@@ -39,6 +39,7 @@ export interface IModuleConfig {
     name: ModuleName;
     serverGroup?: string;
     packageName?: string;
+    osTemplates?: string[];
 }
 
 /**

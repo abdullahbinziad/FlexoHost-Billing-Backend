@@ -4,11 +4,11 @@ import Client from '../../client/client.model';
 import { ProvisioningJobStatus, ServiceActionType, ServiceType } from '../types/enums';
 import {
     hostingPanelProvider,
-    vpsProvider,
     emailProvider,
     licenseProvider
 } from '../providers/stubs';
 import { hostingDetailsRepository } from '../repositories';
+import { vpsService } from '../core/vps.service';
 import { serverService } from '../../server/server.service';
 import * as emailService from '../../email/email.service';
 import config from '../../../config';
@@ -120,7 +120,7 @@ export class ServiceActionWorker {
         const remoteId = service.provisioning?.remoteId;
 
         // HOSTING uses hosting details (serverId, accountUsername); DOMAIN has no remote action.
-        if (!remoteId && service.type !== ServiceType.DOMAIN && service.type !== ServiceType.HOSTING) {
+        if (!remoteId && service.type !== ServiceType.DOMAIN && service.type !== ServiceType.HOSTING && service.type !== ServiceType.VPS) {
             throw new Error('Service missing remoteId to execute action');
         }
 
@@ -129,9 +129,7 @@ export class ServiceActionWorker {
                 await this.executeHostingAction(job, service);
                 break;
             case ServiceType.VPS:
-                if (job.action === ServiceActionType.SUSPEND) await vpsProvider.powerOff(remoteId as string);
-                if (job.action === ServiceActionType.UNSUSPEND) await vpsProvider.start(remoteId as string);
-                if (job.action === ServiceActionType.TERMINATE) await vpsProvider.destroy(remoteId as string);
+                await vpsService.applyLifecycleAction(service._id.toString(), job.action);
                 break;
             case ServiceType.EMAIL:
                 if (job.action === ServiceActionType.SUSPEND) await emailProvider.suspendPlan(remoteId as string);

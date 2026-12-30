@@ -22,6 +22,7 @@ router
 
 router.post('/:id/test-connection', requirePermission('servers:test_connection'), serverController.testConnection);
 router.get('/:id/packages', requirePermission('servers:packages'), serverController.getPackages);
+router.get('/:id/os-templates', requirePermission('servers:packages'), serverController.getOsTemplates);
 router.post('/:id/sync-accounts', requirePermission('servers:sync_accounts'), serverController.syncAccounts);
 
 router.post('/:id/duplicate', requirePermission('servers:duplicate'), serverController.duplicate);

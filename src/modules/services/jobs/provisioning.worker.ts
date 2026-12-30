@@ -229,6 +229,12 @@ export class ProvisioningWorker {
                 });
             }
 
+            if (serviceType === ServiceType.VPS) {
+                serviceNotificationService.notifyVpsReady(serviceId).catch((error: any) => {
+                    logger.warn(`[Provisioning] VPS notification failed for service ${serviceId}: ${error?.message || error}`);
+                });
+            }
+
             if (serviceType === ServiceType.DOMAIN && result.details && clientEmail) {
                 const details = result.details as Record<string, any>;
                 const domainName = details.domainName || 'unknown';
@@ -274,7 +280,7 @@ export class ProvisioningWorker {
                 message: `${serviceType} provisioning completed for service ${(service as any).serviceNumber || serviceId}.`,
                 linkPath: serviceType === ServiceType.DOMAIN
                     ? `/admin/clients/${clientIdStr}/domains/${serviceId}`
-                    : `/admin/clients/${clientIdStr}/hosting/${serviceId}`,
+                    : `/admin/clients/${clientIdStr}/${serviceType === ServiceType.VPS ? 'vps' : 'hosting'}/${serviceId}`,
                 linkLabel: 'View service',
                 clientId: clientIdStr,
                 serviceId,
@@ -316,7 +322,7 @@ export class ProvisioningWorker {
                 message: `${serviceType} provisioning failed for service ${(service as any).serviceNumber || serviceId}: ${errMsg}`,
                 linkPath: serviceType === ServiceType.DOMAIN
                     ? `/admin/clients/${(job.clientId as any)?.toString?.()}/domains/${serviceId}`
-                    : `/admin/clients/${(job.clientId as any)?.toString?.()}/hosting/${serviceId}`,
+                    : `/admin/clients/${(job.clientId as any)?.toString?.()}/${serviceType === ServiceType.VPS ? 'vps' : 'hosting'}/${serviceId}`,
                 linkLabel: 'View service',
                 clientId: (job.clientId as any)?.toString?.(),
                 serviceId,

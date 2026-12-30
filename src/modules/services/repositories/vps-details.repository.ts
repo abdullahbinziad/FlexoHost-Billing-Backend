@@ -9,6 +9,14 @@ export class VpsDetailsRepository {
         return await VpsServiceDetails.findOne({ serviceId }).exec();
     }
 
+    async findWithPassword(serviceId: string): Promise<IVpsServiceDetails | null> {
+        return await VpsServiceDetails.findOne({ serviceId }).select('+rootPasswordSealed').exec();
+    }
+
+    async upsertByServiceId(serviceId: string, data: Partial<IVpsServiceDetails>): Promise<void> {
+        await VpsServiceDetails.updateOne({ serviceId }, { $set: data }, { upsert: true, runValidators: true }).exec();
+    }
+
     async updateByServiceId(serviceId: string, data: Partial<IVpsServiceDetails>): Promise<IVpsServiceDetails | null> {
         return await VpsServiceDetails.findOneAndUpdate(
             { serviceId },

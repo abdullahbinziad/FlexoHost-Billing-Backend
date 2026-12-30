@@ -21,7 +21,8 @@ const moduleSchema = new Schema({
     apiToken: { type: String, select: false }, // Sensitive
     isSecure: { type: Boolean, default: true },
     port: { type: Number, default: 2087 },
-    isPortOverride: { type: Boolean, default: false }
+    isPortOverride: { type: Boolean, default: false },
+    rejectUnauthorized: { type: Boolean, default: true }
 }, { _id: false });
 
 const serverSchema = new Schema<IServerDocument, IServerModel>(
@@ -38,15 +39,14 @@ const serverSchema = new Schema<IServerDocument, IServerModel>(
 
         location: {
             type: String,
-            enum: ['USA', 'Malaysia', 'Singapore', 'Bangladesh', 'Germany', 'Finland'],
+            trim: true,
             required: true,
             default: 'USA'
         },
         /** @deprecated Single group; use groups. Kept so existing DB docs still load. */
-        group: { type: String, enum: ['Web Hosting', 'BDIX Hosting', 'Turbo Hosting', 'Ecommerce Hosting', 'VPS', 'BDIX Vps'] },
+        group: { type: String },
         groups: {
             type: [String],
-            enum: ['Web Hosting', 'BDIX Hosting', 'Turbo Hosting', 'Ecommerce Hosting', 'VPS', 'BDIX Vps'],
             default: ['Web Hosting'],
         },
 
