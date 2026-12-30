@@ -8,14 +8,16 @@ import { ProvisioningJobStatus, ServiceStatus, ServiceType } from '../types/enum
 import OrderItem from '../../order/order-item.model';
 import Product from '../../product/product.model';
 import Server from '../../server/server.model';
+import { getVpsModule, normalizeModuleType } from '../../server/modules/registry';
 import provisioningWorker from '../jobs/provisioning.worker';
 import { getDetailPersister } from '../provisioning/detail-persisters';
 import logger from '../../../utils/logger';
 import { encrypt } from '../../../utils/encryption';
+import { escapeHtml } from '../../../utils/string.util';
 import { adminAlertService } from '../../notification/admin-alert.service';
 import serviceNotificationService from './service-notification.service';
 
-/** Paid item without an automatic provider (VPS, SSL, ...): keep it pending and tell staff. */
+/** Paid item without an automatic provider (SSL, a product with module "none", ...): keep it pending and tell staff. */
 async function flagForManualSetup(orderItemId: string, serviceType: string, order: any, invoice: any): Promise<void> {
     const service: any = await serviceRepository.findByOrderItemId(orderItemId);
     if (!service || service.status !== ServiceStatus.PENDING || service.meta?.awaitingManualSetup) return;
@@ -41,6 +43,34 @@ async function flagForManualSetup(orderItemId: string, serviceType: string, orde
         email: { subject: `[Action needed] ${serviceType} needs manual setup`, html: `<p>${message}</p>`, text: message },
     }).catch((error: any) => {
         logger.warn('[Provisioning] Manual setup alert failed:', error?.message || error);
+    });
+}
+
+/** Server module of the ordered product. Items without a product or module are cPanel hosting. */
+async function getProductModule(item: any): Promise<string> {
+    const product: any = item.productId
+        ? await Product.findById(item.productId).select('module.name').lean()
+        : null;
+    return normalizeModuleType(product?.module?.name);
+}
+
+function alertProvisioningFailed(service: any, order: any, error: string): void {
+    const message = `Hosting service ${service.serviceNumber} (order ${order.orderNumber}) is paid but was not created: ${error}`;
+    adminAlertService.notify({
+        permission: 'notifications:service_alerts',
+        category: 'service',
+        severity: 'high',
+        source: 'system',
+        title: 'Hosting provisioning failed',
+        message,
+        linkPath: `/admin/orders/${order._id.toString()}`,
+        linkLabel: 'View order',
+        clientId: service.clientId?.toString?.(),
+        serviceId: service._id.toString(),
+        orderId: order._id.toString(),
+        email: { subject: '[Provisioning Alert] Hosting provisioning failed', html: `<p>${escapeHtml(message)}</p>`, text: message },
+    }).catch((alertError: any) => {
+        logger.warn('[Provisioning] Failure alert failed:', alertError?.message || alertError);
     });
 }
 
@@ -84,7 +114,8 @@ export const handleInvoicePaid = async (invoiceId: string | mongoose.Types.Objec
         const serviceType = (typeof rawType === 'string' ? rawType.toUpperCase() : rawType) as ServiceType;
 
         // Direct one-shot hosting provisioning immediately on payment.
-        if (serviceType === ServiceType.HOSTING) {
+        const module = await getProductModule(item);
+        if (serviceType === ServiceType.HOSTING && module === 'cpanel') {
             const existingService = await serviceRepository.findByOrderItemId(orderItemId);
             if (
                 existingService &&
@@ -160,6 +191,7 @@ export const handleInvoicePaid = async (invoiceId: string | mongoose.Types.Objec
                     await serviceRepository.updateStatus((latestService._id as any).toString(), ServiceStatus.FAILED, {
                         provisioning: { lastError: err?.message || 'Inline hosting provisioning failed' } as any,
                     } as any);
+                    alertProvisioningFailed(latestService, order, err?.message || 'Unknown error');
                 }
                 inlineFailed++;
                 logger.warn(`[Provisioning] Inline hosting failed for orderItem ${orderItemId}: ${err?.message || err}`);
@@ -167,7 +199,7 @@ export const handleInvoicePaid = async (invoiceId: string | mongoose.Types.Objec
             continue;
         }
 
-        if (serviceType !== ServiceType.DOMAIN) {
+        if (serviceType !== ServiceType.DOMAIN && !(serviceType === ServiceType.VPS && getVpsModule(module))) {
             manualSetups++;
             await flagForManualSetup(orderItemId, serviceType, order, invoice);
             continue;

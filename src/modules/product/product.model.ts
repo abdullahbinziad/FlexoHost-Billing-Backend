@@ -64,6 +64,11 @@ const moduleConfigSchema = new Schema({
     packageName: {
         type: String,
         trim: true
+    },
+    /** VPS only: OS templates the customer can choose from. The first one is the default. */
+    osTemplates: {
+        type: [String],
+        default: undefined
     }
 }, { _id: false });
 

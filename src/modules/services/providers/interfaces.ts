@@ -11,19 +11,6 @@ export interface IHostingPanelProvider {
     terminateAccount(remoteId: string): Promise<boolean>;
 }
 
-export interface VpsInstanceRequest {
-    region: string;
-    planId: string;
-    osImage: string;
-}
-
-export interface IVpsProvider {
-    createInstance(req: VpsInstanceRequest): Promise<{ remoteId: string, ipAddresses: string[] }>;
-    powerOff(remoteId: string): Promise<boolean>;
-    start(remoteId: string): Promise<boolean>;
-    destroy(remoteId: string): Promise<boolean>;
-}
-
 export interface EmailTenantRequest {
     domain: string;
     mailboxCount: number;

@@ -88,6 +88,17 @@ export const createProductValidation = [
         .optional()
         .trim(),
 
+    body('module.osTemplates')
+        .optional()
+        .isArray({ max: 100 })
+        .withMessage('OS templates must be a list'),
+
+    body('module.osTemplates.*')
+        .isString()
+        .trim()
+        .notEmpty()
+        .withMessage('OS template names cannot be empty'),
+
     body('freeDomain.enabled')
         .optional()
         .isBoolean()

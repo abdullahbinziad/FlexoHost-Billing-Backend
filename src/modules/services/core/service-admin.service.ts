@@ -5,10 +5,12 @@ import {
     ServiceStatus,
     ProvisioningJobStatus,
     ServiceType,
+    ServiceActionType,
     normalizeBillingCycle,
     normalizeServiceStatus,
 } from '../types/enums';
 import { serverService } from '../../server/server.service';
+import { vpsService } from './vps.service';
 import provisioningWorker from '../jobs/provisioning.worker';
 import Order from '../../order/order.model';
 import OrderItem from '../../order/order-item.model';
@@ -120,9 +122,11 @@ export class ServiceAdminService {
 
         if (action === ServiceAdminAction.SUSPEND) {
             if (service.type === ServiceType.HOSTING) await this.callWhmForHosting(serviceId, 'suspend');
+            if (service.type === ServiceType.VPS) await vpsService.applyLifecycleAction(serviceId, ServiceActionType.SUSPEND, { allowUnlinked: true });
             await serviceRepository.updateStatus(serviceId, ServiceStatus.SUSPENDED);
         } else if (action === ServiceAdminAction.UNSUSPEND) {
             if (service.type === ServiceType.HOSTING) await this.callWhmForHosting(serviceId, 'unsuspend');
+            if (service.type === ServiceType.VPS) await vpsService.applyLifecycleAction(serviceId, ServiceActionType.UNSUSPEND, { allowUnlinked: true });
             await serviceRepository.updateStatus(serviceId, ServiceStatus.ACTIVE, {
                 suspendedAt: null as any
             });
@@ -160,6 +164,7 @@ export class ServiceAdminService {
             ).exec();
         } else if (action === ServiceAdminAction.TERMINATE) {
             if (service.type === ServiceType.HOSTING) await this.callWhmForHosting(serviceId, 'terminate');
+            if (service.type === ServiceType.VPS) await vpsService.applyLifecycleAction(serviceId, ServiceActionType.TERMINATE, { allowUnlinked: true });
             await serviceRepository.updateStatus(serviceId, ServiceStatus.TERMINATED);
         } else if (action === ServiceAdminAction.DELETE) {
             await ProvisioningJob.deleteMany({ orderItemId: service.orderItemId }).exec();
@@ -401,7 +406,9 @@ export class ServiceAdminService {
             userAgent: actorUserAgent,
         });
 
-        await serviceNotificationService.notifyActionSuccess({
+        // A queued VPS setup has not finished yet. The worker tells the customer when it has.
+        const isQueuedSetup = action === ServiceAdminAction.RETRY_PROVISION && service.type !== ServiceType.HOSTING;
+        if (!isQueuedSetup) await serviceNotificationService.notifyActionSuccess({
             serviceId,
             action,
             actorUserId,

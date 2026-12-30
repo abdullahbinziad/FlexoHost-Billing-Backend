@@ -6,6 +6,7 @@ import Server from '../../server/server.model';
 import OrderItem from '../../order/order-item.model';
 import Product from '../../product/product.model';
 import HostingServiceDetails from '../models/hosting-details.model';
+import VpsServiceDetails from '../models/vps-details.model';
 import DomainServiceDetails from '../models/domain-details.model';
 import { resolveDomainFqdnFromDetailsAndOrderItem } from '../../domain/utils/domain-display';
 import type { WhmApiClient } from '../../whm/whm-api-client';
@@ -105,6 +106,12 @@ export class ServiceClientService {
             }
         }
 
+        const vpsServiceIds = services.filter((s) => s.type === ServiceType.VPS).map((s) => s._id);
+        const vpsRows = vpsServiceIds.length > 0
+            ? await VpsServiceDetails.find({ serviceId: { $in: vpsServiceIds } }).select('serviceId hostname ipAddresses region').lean()
+            : [];
+        const vpsMap = new Map(vpsRows.map((v) => [v.serviceId.toString(), v]));
+
         return services.map((s) => {
             const svc = s.toObject ? s.toObject() : { ...s };
             const oi = orderItemMap[(s.orderItemId as any)?.toString?.() || s.orderItemId];
@@ -120,6 +127,11 @@ export class ServiceClientService {
                     (fromOrderLoc ? String(fromOrderLoc).trim() : undefined) ||
                     (orderedMetaLoc ? String(orderedMetaLoc).trim() : undefined) ||
                     undefined;
+            }
+            if (s.type === ServiceType.VPS) {
+                const vps = vpsMap.get(String(s._id));
+                svc.identifier = vps?.ipAddresses?.[0] || vps?.hostname || '—';
+                svc.serverLocation = vps?.region || oi?.configSnapshot?.serverLocation || undefined;
             }
             if (s.type === ServiceType.DOMAIN) {
                 const d = domainMap[(s._id as any)?.toString?.() || s._id];

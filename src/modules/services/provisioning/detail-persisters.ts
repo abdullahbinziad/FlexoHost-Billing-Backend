@@ -47,10 +47,7 @@ async function persistVpsDetails(
     serviceId: mongoose.Types.ObjectId,
     details: Record<string, unknown>
 ): Promise<void> {
-    await vpsDetailsRepository.create({
-        serviceId,
-        ...details,
-    } as any);
+    await vpsDetailsRepository.upsertByServiceId(serviceId.toString(), details as any);
 }
 
 async function persistEmailDetails(

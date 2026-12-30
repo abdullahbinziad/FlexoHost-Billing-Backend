@@ -79,7 +79,7 @@ class ServerController {
     });
 
     testConnection = catchAsync(async (req: Request, res: Response) => {
-        const result = await serverService.testWhmConnection(req.params.id);
+        const result = await serverService.testConnection(req.params.id);
         if (result.success) {
             return ApiResponse.success(res, 200, 'Connection successful', result);
         }
@@ -87,11 +87,19 @@ class ServerController {
     });
 
     getPackages = catchAsync(async (req: Request, res: Response) => {
-        const { packages, error } = await serverService.listWhmPackages(req.params.id);
+        const { packages, error } = await serverService.listPackages(req.params.id);
         if (error) {
             return ApiResponse.error(res, 400, error, { packages: [] });
         }
         return ApiResponse.success(res, 200, 'Packages retrieved', { packages });
+    });
+
+    getOsTemplates = catchAsync(async (req: Request, res: Response) => {
+        const { osTemplates, error } = await serverService.listOsTemplates(req.params.id);
+        if (error) {
+            return ApiResponse.error(res, 400, error, { osTemplates: [] });
+        }
+        return ApiResponse.success(res, 200, 'OS templates retrieved', { osTemplates });
     });
 
     syncAccounts = catchAsync(async (req: Request, res: Response) => {

@@ -2,6 +2,7 @@ import express from 'express';
 import { protect, restrictTo } from '../../middlewares/auth';
 import { requirePermission } from '../../middlewares/requirePermission';
 import { getClientServices, getClientServiceById, getCpanelShortcuts, getShortcutLoginUrl, getHostingUsage, refreshHostingUsage, createHostingEmailAccount } from './controllers/service-client.controller';
+import { getVpsStatus, powerVps, revealVpsRootPassword } from './controllers/vps-client.controller';
 import { suspendService, unsuspendService, terminateService, cancelPendingService, deleteService, changePackageService, changePasswordService, retryProvisionService, revealServiceModulePassword, updateServiceAutomation, updateServiceAdminNotes, updateServiceStatus, updateServiceProfile } from './controllers/service-admin.controller';
 import { systemAdminController } from './controllers/system-admin.controller';
 
@@ -18,6 +19,11 @@ router.get('/client/:clientId/:serviceId/login/shortcut/:shortcutKey', authClien
 router.post('/client/:clientId/:serviceId/email/accounts', authClient, createHostingEmailAccount);
 router.get('/client/:clientId/:serviceId/usage', authClient, getHostingUsage);
 router.post('/client/:clientId/:serviceId/usage/refresh', authClient, refreshHostingUsage);
+
+// VPS control (owner, grantee with access, or staff)
+router.get('/client/:clientId/:serviceId/vps/status', authClient, getVpsStatus);
+router.post('/client/:clientId/:serviceId/vps/power', authClient, powerVps);
+router.post('/client/:clientId/:serviceId/vps/root-password', authClient, revealVpsRootPassword);
 
 // Admin routes
 router.post('/admin/:serviceId/suspend', ...authAdmin, suspendService);

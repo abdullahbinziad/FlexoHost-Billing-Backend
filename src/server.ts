@@ -6,6 +6,8 @@ import { automationScheduler } from './modules/services/jobs/automation.schedule
 import { getBillingSettings } from './modules/billing-settings/billing-settings.service';
 import { setRuntimeBdtRateToBase } from './modules/exchange-rate/runtime-fx-rate.service';
 import { ensureUserProviderIndex } from './modules/user/user-index.migration';
+import { serverGroupService } from './modules/server/server-group.service';
+import { serverService } from './modules/server/server.service';
 import logger from './utils/logger';
 
 const UNSAFE_SECRETS = ['your-super-secret', 'change-this-in-production', 'change-in-production', 'dev-secret', 'secret'];
@@ -25,6 +27,8 @@ const startServer = async () => {
         validateSecrets();
         await connectDB();
         await ensureUserProviderIndex();
+        await serverGroupService.ensureGroups();
+        await serverService.sealLegacyPasswords();
         const billingSettings = await getBillingSettings();
         setRuntimeBdtRateToBase(billingSettings.exchangeRateBdt);
         await refreshDomainSystemSettingsCache();

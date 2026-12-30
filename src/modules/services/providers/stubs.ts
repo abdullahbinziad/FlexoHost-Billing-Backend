@@ -1,10 +1,8 @@
 import {
     IHostingPanelProvider,
-    IVpsProvider,
     IEmailProvider,
     ILicenseProvider,
     HostingAccountRequest,
-    VpsInstanceRequest,
     EmailTenantRequest,
     LicenseIssueRequest
 } from './interfaces';
@@ -21,18 +19,6 @@ export class HostingPanelStub implements IHostingPanelProvider {
     async suspendAccount(_remoteId: string, _reason?: string) { return true; }
     async unsuspendAccount(_remoteId: string) { return true; }
     async terminateAccount(_remoteId: string) { return true; }
-}
-
-export class VpsProviderStub implements IVpsProvider {
-    async createInstance(_req: VpsInstanceRequest) {
-        return {
-            remoteId: `vps_${Date.now()}`,
-            ipAddresses: ['10.0.0.5']
-        };
-    }
-    async powerOff(_remoteId: string) { return true; }
-    async start(_remoteId: string) { return true; }
-    async destroy(_remoteId: string) { return true; }
 }
 
 export class EmailProviderStub implements IEmailProvider {
@@ -56,6 +42,5 @@ export class LicenseProviderStub implements ILicenseProvider {
 }
 
 export const hostingPanelProvider = new HostingPanelStub();
-export const vpsProvider = new VpsProviderStub();
 export const emailProvider = new EmailProviderStub();
 export const licenseProvider = new LicenseProviderStub();

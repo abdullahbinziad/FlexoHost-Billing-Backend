@@ -1,8 +1,5 @@
 import mongoose, { Document, Model } from 'mongoose';
 
-export type ServerLocation = 'USA' | 'Malaysia' | 'Singapore' | 'Bangladesh' | 'Germany' | 'Finland';
-export type ServerGroup = 'Web Hosting' | 'BDIX Hosting' | 'Turbo Hosting' | 'Ecommerce Hosting' | 'VPS' | 'BDIX Vps';
-
 export interface INameServer {
     ns1: string;
     ns1Ip?: string;
@@ -17,13 +14,16 @@ export interface INameServer {
 }
 
 export interface IServerModule {
-    type: string; // e.g., 'cpanel'
+    /** A key of the server module registry, e.g. 'cpanel' or 'virtualizor' */
+    type: string;
     username: string;
     password?: string;
     apiToken?: string;
     isSecure: boolean;
     port: number;
     isPortOverride?: boolean;
+    /** False accepts a self-signed certificate. */
+    rejectUnauthorized?: boolean;
 }
 
 export interface IServer {
@@ -37,11 +37,12 @@ export interface IServer {
     statusAddress?: string;
     isEnabled: boolean;
 
-    location: ServerLocation;
+    location: string;
     /** @deprecated Use groups. Kept for DB backward compatibility. */
-    group?: ServerGroup;
+    group?: string;
     /** A server can belong to multiple groups */
-    groups: ServerGroup[];
+    /** Names of ServerGroup documents. */
+    groups: string[];
 
     nameservers: INameServer;
     module: IServerModule;

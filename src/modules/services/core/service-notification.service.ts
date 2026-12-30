@@ -9,7 +9,7 @@ import { buildCustomEmailHtml } from '../../email/build-custom-email';
 import { decrypt } from '../../../utils/encryption';
 import type { SendResult } from '../../email/templates/types';
 import notificationService from '../../notification/notification.service';
-import { serviceRepository, hostingDetailsRepository } from '../repositories';
+import { serviceRepository, hostingDetailsRepository, vpsDetailsRepository } from '../repositories';
 import { ServiceAdminAction } from '../models/service-audit-log.model';
 import { ServiceType } from '../types/enums';
 
@@ -301,6 +301,48 @@ export class ServiceNotificationService {
         }
 
         return { email, portalNotificationCreated };
+    }
+
+    /** Tell the customer their VPS is ready. The root password stays in the portal, out of the email. */
+    async notifyVpsReady(serviceId: string): Promise<void> {
+        const ctx = await this.resolveContext(serviceId);
+        const details = await vpsDetailsRepository.findByServiceId(serviceId);
+        const ip = details?.ipAddresses?.[0];
+        const message = [
+            `Your VPS ${ctx.serviceIdentifier} is ready.`,
+            ip && `IP address: ${ip}`,
+            details?.osImage && `Operating system: ${details.osImage}`,
+            `See the root password and manage the VPS: ${ctx.manageServiceUrl}`,
+        ].filter(Boolean).join('\n');
+
+        if (ctx.clientEmail) {
+            await emailService.sendEmail({
+                to: ctx.clientEmail,
+                subject: `Your VPS is ready - ${ctx.serviceIdentifier}`,
+                text: message,
+                html: buildCustomEmailHtml({ clientName: ctx.customerName, message, senderLabel: config.app.companyName }),
+                logContext: {
+                    clientId: ctx.service.clientId?.toString(),
+                    serviceId,
+                    actorType: 'system',
+                    source: 'system',
+                    emailType: 'vps_ready',
+                    bodyPreview: message,
+                },
+            });
+        }
+        const userId = (ctx.client as any).user?._id || (ctx.client as any).user || (ctx.service as any).userId;
+        if (!userId) return;
+        await notificationService.create({
+            userId: asObjectId(userId),
+            clientId: asObjectId(ctx.service.clientId),
+            category: 'service',
+            title: 'VPS ready',
+            message: `${ctx.serviceIdentifier} is ready to use.`,
+            linkPath: getServicePath(ctx.service, serviceId),
+            linkLabel: 'View service',
+            meta: { serviceId, serviceType: ctx.service.type },
+        });
     }
 
     async notifyActionSuccess(input: {

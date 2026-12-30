@@ -9,6 +9,8 @@ import { getNextSequence, formatSequenceId } from '../../models/counter.model';
 import Product from '../product/product.model';
 import Client from '../client/client.model';
 import Server from '../server/server.model';
+import { firstServerGroups, parseServerGroups } from '../server/server-picker';
+import { chooseOsTemplate } from '../product/os-template.util';
 import { serverService } from '../server/server.service';
 import invoiceService from '../invoice/invoice.service';
 import Invoice from '../invoice/invoice.model';
@@ -87,16 +89,6 @@ function generateHostingAccountPassword(): string {
 
 function normalizeCodeSafe(value: unknown): string {
     return typeof value === 'string' ? value.trim().toUpperCase() : '';
-}
-
-function parseServerGroups(raw: unknown): string[] {
-    if (Array.isArray(raw)) {
-        return raw.map((v) => String(v || '').trim()).filter(Boolean);
-    }
-    if (typeof raw === 'string') {
-        return raw.split(',').map((v) => v.trim()).filter(Boolean);
-    }
-    return [];
 }
 
 /** Match WHM listaccts domain field to our primary domain (createacct can succeed after HTTP timeout). */
@@ -295,6 +287,9 @@ class OrderService {
                     serverGroup: product.module?.serverGroup,
                     serverGroups: parseServerGroups((product as any)?.module?.serverGroups ?? product.module?.serverGroup),
                     primaryDomain,
+                    ...(product.type === 'vps' && {
+                        osTemplate: chooseOsTemplate((product as any).module?.osTemplates, payload.osTemplate),
+                    }),
                     /** Exact WHM package name from product module (used for provisioning + admin UI). */
                     whmPackageName: (product as any)?.module?.packageName
                         ? String((product as any).module.packageName).trim()
@@ -1198,53 +1193,19 @@ class OrderService {
         if (!primaryDomain) {
             throw new Error('Primary domain is required for cPanel account creation');
         }
-        const location = config.serverLocation ? String(config.serverLocation).toLowerCase() : '';
-        const serverGroup = config.serverGroup || '';
         const product = await Product.findById(orderItem?.productId).lean();
-        const configuredServerGroups = parseServerGroups(
-            config.serverGroups
-            ?? serverGroup
-            ?? (product as any)?.module?.serverGroups
-            ?? (product as any)?.module?.serverGroup
+        const groups = firstServerGroups(
+            config.serverGroups,
+            config.serverGroup,
+            (product as any)?.module?.serverGroups,
+            (product as any)?.module?.serverGroup
         );
         const defaultPackageName = (product as any)?.module?.packageName || '';
         const whmPackageName = chosenPackage || defaultPackageName;
 
         let serverId = chosenServerId;
         if (!serverId) {
-            const candidateServers = await Server.find({ isEnabled: true }).lean();
-            if (candidateServers.length === 0) {
-                throw new Error('No servers configured. Add at least one server in Admin → Servers and ensure it is enabled.');
-            }
-            const locMatch = (s: any) => !location || String(s.location || '').toLowerCase() === location;
-            const groupMatch = (s: any) => {
-                if (configuredServerGroups.length === 0) return true;
-                const groups = parseServerGroups(Array.isArray(s.groups) ? s.groups : s.group);
-                return groups.length === 0 || configuredServerGroups.some((g) => groups.includes(g));
-            };
-            const eligible = candidateServers.filter((s: any) => locMatch(s) && groupMatch(s));
-            const serversToConsider = eligible.length > 0 ? eligible : candidateServers;
-            const withCount = await Promise.all(serversToConsider.map(async (s: any) => {
-                const { count, error } = await serverService.getWhmAccountCount(s._id.toString());
-                return {
-                    server: s,
-                    count,
-                    maxAccounts: Number(s.maxAccounts ?? 200),
-                    countError: error,
-                };
-            }));
-            // Never select servers when WHM account count could not be verified.
-            const readableCounts = withCount.filter((w: any) => !w.countError);
-            const withCapacity = readableCounts.filter((w: any) => w.count < w.maxAccounts);
-            withCapacity.sort((a: any, b: any) => a.count - b.count);
-            const picked = withCapacity[0]?.server;
-            if (!picked) {
-                const allHadCountErrors = withCount.every((w: any) => w.countError);
-                throw new Error(allHadCountErrors
-                    ? 'WHM account count could not be read for any server. Check Admin → Servers: WHM API token and connectivity.'
-                    : 'No server with capacity (all servers at or over max accounts). Increase Max Accounts in Admin → Servers or add another server.');
-            }
-            serverId = picked._id.toString();
+            serverId = await serverService.pickServer({ moduleType: 'cpanel', location: config.serverLocation, groups });
         }
         if (!serverId) {
             throw new Error('No server selected for hosting account');
@@ -1255,7 +1216,7 @@ class OrderService {
         if (!selectedServer) {
             throw new Error('Selected server not found');
         }
-        const { count: selectedCount, error: selectedCountError } = await serverService.getWhmAccountCount(serverId);
+        const { count: selectedCount, error: selectedCountError } = await serverService.getAccountCount(serverId);
         if (selectedCountError) {
             throw new Error(
                 `Could not verify account count for selected server ${selectedServer.name || selectedServer.hostname || serverId}: ${selectedCountError}`
