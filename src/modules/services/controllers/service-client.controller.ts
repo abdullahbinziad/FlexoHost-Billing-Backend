@@ -1,4 +1,8 @@
 import { Request, Response } from 'express';
+import ApiError from '../../../utils/apiError';
+import ApiResponse from '../../../utils/apiResponse';
+import catchAsync from '../../../utils/catchAsync';
+import { renewalInvoiceService } from '../core/renewal-invoice.service';
 import serviceClientService from '../core/service-client.service';
 import { ServiceType } from '../types/enums';
 import { requireClientAccess } from '../../client-access-grant/require-client-access';
@@ -148,3 +152,31 @@ export const refreshHostingUsage = async (req: Request, res: Response): Promise<
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
+/** Switch automatic renewal on or off. Body: { enabled: boolean }. */
+export const setServiceAutoRenew = catchAsync(async (req: Request, res: Response) => {
+    const { clientId, serviceId } = req.params;
+    const access = await requireClientAccess(req, res, clientId, { serviceId, requiredPermission: 'manage' });
+    if (!access) return;
+    if (typeof req.body?.enabled !== 'boolean') throw new ApiError(400, 'enabled must be true or false');
+    const service = await serviceClientService.setAutoRenew(access.clientId, serviceId, req.body.enabled, (req as any).user?._id?.toString());
+    return ApiResponse.ok(res, `Auto-renew ${service.autoRenew ? 'enabled' : 'disabled'}`, {
+        autoRenew: service.autoRenew,
+        nextDueDate: service.nextDueDate,
+    });
+});
+
+/** "Renew now": the open renewal invoice of this service, created when there is none yet. */
+export const createRenewalInvoice = catchAsync(async (req: Request, res: Response) => {
+    const { clientId, serviceId } = req.params;
+    const access = await requireClientAccess(req, res, clientId, { serviceId, requiredPermission: 'manage' });
+    if (!access) return;
+    await serviceClientService.assertOwned(access.clientId, serviceId);
+    const { invoice, reusedExisting } = await renewalInvoiceService.getOrCreateForService(serviceId);
+    return ApiResponse.ok(res, 'Renewal invoice ready', {
+        invoiceId: invoice._id.toString(),
+        invoiceNumber: invoice.invoiceNumber,
+        status: invoice.status,
+        reusedExisting,
+    });
+});

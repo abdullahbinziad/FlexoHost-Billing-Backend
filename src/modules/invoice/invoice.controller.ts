@@ -16,9 +16,11 @@ function getUserAgent(req: Request): string {
     return (req.headers['user-agent'] as string) || '';
 }
 
+const actorIdOf = (req: Request): string | undefined => (req as any).user?._id?.toString();
+
 const ALLOWED_INVOICE_CREATE_FIELDS = [
     'clientId', 'billedTo', 'items', 'currency', 'invoiceDate', 'dueDate',
-    'discount', 'credit', 'orderId',
+    'discount', 'orderId',
 ];
 
 class InvoiceController {
@@ -122,7 +124,7 @@ class InvoiceController {
             throw new Error('Invalid status');
         }
 
-        const invoice = await invoiceService.updateInvoiceStatus(id, status);
+        const invoice = await invoiceService.updateInvoiceStatus(id, status, actorIdOf(req));
         const authReq = req as AuthRequest;
         const eventType = status === InvoiceStatus.PAID ? 'invoice_paid' : status === InvoiceStatus.CANCELLED ? 'invoice_cancelled' : 'invoice_updated';
         auditLogSafe({
@@ -152,7 +154,7 @@ class InvoiceController {
     deleteInvoice = catchAsync(async (req: Request, res: Response) => {
         const { id } = req.params;
         const invoice = await invoiceService.getInvoiceById(id);
-        await invoiceService.deleteInvoice(id);
+        await invoiceService.deleteInvoice(id, actorIdOf(req));
         const authReq = req as AuthRequest;
         auditLogSafe({
             message: `Invoice ${invoice.invoiceNumber} deleted`,
@@ -182,7 +184,7 @@ class InvoiceController {
             transactionFees,
             transactionId,
             sendEmail,
-        });
+        }, actorIdOf(req));
         const authReq = req as AuthRequest;
         auditLogSafe({
             message: `Payment recorded for Invoice ${invoice.invoiceNumber}: ${amount} ${invoice.currency}`,
@@ -237,7 +239,7 @@ class InvoiceController {
             transactionIdPrefix,
             sendEmail,
             reminderTemplate,
-        });
+        }, actorIdOf(req));
 
         const authReq = req as AuthRequest;
         auditLogSafe({

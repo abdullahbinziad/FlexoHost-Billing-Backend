@@ -10,6 +10,7 @@ export interface BillingSettingsDto {
     overdueExtraChargeDays: number;
     overdueExtraChargeAmount: number;
     overdueExtraChargeType: 'fixed' | 'percent';
+    overdueExtraChargeCurrency: string;
     reminderPreDays: number;
     reminderOverdue1Days: number;
     reminderOverdue2Days: number;
@@ -55,6 +56,7 @@ export async function getBillingSettings(): Promise<BillingSettingsDto> {
         overdueExtraChargeDays: (doc.overdueExtraChargeDays as number | undefined) ?? DEFAULT_BILLING_SETTINGS.overdueExtraChargeDays,
         overdueExtraChargeAmount: (doc.overdueExtraChargeAmount as number | undefined) ?? DEFAULT_BILLING_SETTINGS.overdueExtraChargeAmount,
         overdueExtraChargeType: ((doc.overdueExtraChargeType as string | undefined) ?? DEFAULT_BILLING_SETTINGS.overdueExtraChargeType) as 'fixed' | 'percent',
+        overdueExtraChargeCurrency: (doc.overdueExtraChargeCurrency as string | undefined) ?? DEFAULT_BILLING_SETTINGS.overdueExtraChargeCurrency,
         reminderPreDays: (doc.reminderPreDays as number | undefined) ?? DEFAULT_BILLING_SETTINGS.reminderPreDays,
         reminderOverdue1Days: (doc.reminderOverdue1Days as number | undefined) ?? DEFAULT_BILLING_SETTINGS.reminderOverdue1Days,
         reminderOverdue2Days: (doc.reminderOverdue2Days as number | undefined) ?? DEFAULT_BILLING_SETTINGS.reminderOverdue2Days,
@@ -93,6 +95,7 @@ export async function updateBillingSettings(
         new: true,
         upsert: true,
         setDefaultsOnInsert: true,
+        runValidators: true,
     }).exec();
 
     if (!doc) {

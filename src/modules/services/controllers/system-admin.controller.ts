@@ -1,3 +1,5 @@
+import { isDuplicateKeyError } from '../../../utils/transaction';
+import { serviceActionKey } from '../core/service-action-queue';
 import { Request, Response } from 'express';
 import ProvisioningJob from '../models/provisioning-job.model';
 import ServiceActionJob from '../models/service-action-job.model';
@@ -53,6 +55,7 @@ export const systemAdminController = {
             job.lastError = undefined;
             job.lockedAt = undefined;
             job.lockOwner = undefined;
+            job.nextAttemptAt = undefined;
             await job.save();
 
             // Fire worker manually
@@ -94,7 +97,14 @@ export const systemAdminController = {
             job.lastError = undefined;
             job.lockedAt = undefined;
             job.lockOwner = undefined;
-            await job.save();
+            job.nextAttemptAt = undefined;
+            job.activeKey = serviceActionKey(job.serviceId, job.action);
+            try {
+                await job.save();
+            } catch (error) {
+                if (!isDuplicateKeyError(error)) throw error;
+                return res.status(409).json({ success: false, message: 'The same action is already waiting for this service' });
+            }
 
             // Fire worker manually
             serviceActionWorker.processQueuedJobs().catch(console.error);

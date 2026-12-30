@@ -1,3 +1,6 @@
+import { fromMinor, toMinor } from '../../utils/money';
+import { LedgerAccount, LedgerEntryType } from '../ledger/ledger-entry.model';
+import { walletService } from '../wallet/wallet.service';
 import mongoose from 'mongoose';
 import ApiError from '../../utils/apiError';
 import config from '../../config';
@@ -674,14 +677,17 @@ class AffiliateService {
         const affectedProfiles = new Set<string>();
         for (const commission of commissions) {
             if (commission.status === AffiliateCommissionStatus.CREDITED) {
-                const client = await Client.findById(commission.affiliateClientId).exec();
-                if (client && client.accountCreditCurrency === commission.currency) {
-                    client.accountCreditBalance = Math.max(
-                        0,
-                        round2((client.accountCreditBalance || 0) - (commission.commissionAmount || 0))
-                    );
-                    await client.save();
-                }
+                // Take back what is still there. Credit that was already spent stays spent.
+                const available = await walletService.getBalance(commission.affiliateClientId, commission.currency);
+                await walletService.debit({
+                    key: `affiliate-reversal:${commission._id}`,
+                    type: LedgerEntryType.WALLET_DEBIT,
+                    clientId: commission.affiliateClientId,
+                    currency: commission.currency,
+                    minor: Math.min(available, toMinor(commission.commissionAmount)),
+                    counterpart: { account: LedgerAccount.ADJUSTMENT, ref: 'affiliate' },
+                    note: reason,
+                });
             }
 
             commission.status = AffiliateCommissionStatus.REVERSED;
@@ -1072,9 +1078,20 @@ class AffiliateService {
             notes: 'Redeemed to account credit',
         });
 
-        client.accountCreditBalance = round2((client.accountCreditBalance || 0) + requestedAmount);
-        client.accountCreditCurrency = currency;
-        await client.save();
+        if (!client.accountCreditCurrency) {
+            client.accountCreditCurrency = currency;
+            await client.save();
+        }
+        await walletService.credit({
+            key: `affiliate-redeem:${new mongoose.Types.ObjectId()}`,
+            type: LedgerEntryType.WALLET_CREDIT,
+            clientId: client._id,
+            currency,
+            minor: toMinor(requestedAmount),
+            counterpart: { account: LedgerAccount.ADJUSTMENT, ref: 'affiliate' },
+            note: 'Affiliate earnings',
+        });
+        client.accountCreditBalance = fromMinor(await walletService.getBalance(client._id, currency));
 
         await this.syncProfileStats(profile._id);
 

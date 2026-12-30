@@ -17,7 +17,8 @@ export enum ServiceAdminAction {
 }
 
 export interface IServiceAuditLog extends Document {
-    actorUserId: mongoose.Types.ObjectId;
+    /** Empty when the system did it. */
+    actorUserId?: mongoose.Types.ObjectId;
     clientId: mongoose.Types.ObjectId;
     serviceId: mongoose.Types.ObjectId;
     action: ServiceAdminAction;
@@ -30,7 +31,7 @@ export interface IServiceAuditLog extends Document {
 
 const serviceAuditLogSchema = new Schema<IServiceAuditLog>(
     {
-        actorUserId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+        actorUserId: { type: Schema.Types.ObjectId, ref: 'User', index: true },
         clientId: { type: Schema.Types.ObjectId, ref: 'Client', required: true, index: true },
         serviceId: { type: Schema.Types.ObjectId, ref: 'Service_WHMCS', required: true, index: true },
         action: { type: String, enum: Object.values(ServiceAdminAction), required: true },

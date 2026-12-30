@@ -6,6 +6,7 @@ import {
     ProvisioningJobStatus,
     ServiceType,
     ServiceActionType,
+    SuspensionSource,
     normalizeBillingCycle,
     normalizeServiceStatus,
 } from '../types/enums';
@@ -26,8 +27,23 @@ import Product from '../../product/product.model';
 import { encrypt, decrypt } from '../../../utils/encryption';
 import Invoice from '../../invoice/invoice.model';
 import { InvoiceStatus } from '../../invoice/invoice.interface';
+import { settlementService } from '../../billing/settlement.service';
+import { DomainEventType } from '../../events/domain-event.model';
+import { eventBus } from '../../events/event-bus';
+import { withTransaction } from '../../../utils/transaction';
 import currencyService from '../../currency/currency.service';
 import serviceNotificationService from './service-notification.service';
+
+function withoutSuspension(meta: Record<string, any> | undefined): Record<string, any> {
+    const { suspensionSource: _source, suspendReason: _reason, ...rest } = meta || {};
+    return rest;
+}
+
+/** Lets the billing side close the open invoices of a service that no longer exists. */
+async function publishServiceEnded(serviceId: string, reason: string): Promise<void> {
+    await withTransaction((session) => eventBus.publish(DomainEventType.SERVICE_ENDED, serviceId, { reason }, session));
+    eventBus.kick();
+}
 
 export class ServiceAdminService {
     private getEncryptedModulePasswordMetaUpdate(extra?: { password?: string }) {
@@ -123,12 +139,15 @@ export class ServiceAdminService {
         if (action === ServiceAdminAction.SUSPEND) {
             if (service.type === ServiceType.HOSTING) await this.callWhmForHosting(serviceId, 'suspend');
             if (service.type === ServiceType.VPS) await vpsService.applyLifecycleAction(serviceId, ServiceActionType.SUSPEND, { allowUnlinked: true });
-            await serviceRepository.updateStatus(serviceId, ServiceStatus.SUSPENDED);
+            await serviceRepository.updateStatus(serviceId, ServiceStatus.SUSPENDED, {
+                meta: { ...(service.meta || {}), suspensionSource: SuspensionSource.ADMIN, suspendReason: 'Suspended by staff' },
+            } as any);
         } else if (action === ServiceAdminAction.UNSUSPEND) {
             if (service.type === ServiceType.HOSTING) await this.callWhmForHosting(serviceId, 'unsuspend');
             if (service.type === ServiceType.VPS) await vpsService.applyLifecycleAction(serviceId, ServiceActionType.UNSUSPEND, { allowUnlinked: true });
             await serviceRepository.updateStatus(serviceId, ServiceStatus.ACTIVE, {
-                suspendedAt: null as any
+                suspendedAt: null as any,
+                meta: withoutSuspension(service.meta),
             });
         } else if (action === ServiceAdminAction.CANCEL_PENDING) {
             const cancellableStatuses = [ServiceStatus.PENDING, ServiceStatus.PROVISIONING, ServiceStatus.FAILED];
@@ -147,15 +166,11 @@ export class ServiceAdminService {
             } as any);
 
             if (service.invoiceId) {
-                await Invoice.updateOne(
-                    {
-                        _id: service.invoiceId,
-                        status: { $in: [InvoiceStatus.UNPAID, InvoiceStatus.OVERDUE] },
-                    },
-                    {
-                        $set: { status: InvoiceStatus.CANCELLED },
-                    }
-                ).exec();
+                const open = await Invoice.exists({
+                    _id: service.invoiceId,
+                    status: { $in: [InvoiceStatus.UNPAID, InvoiceStatus.OVERDUE] },
+                });
+                if (open) await settlementService.cancelInvoice(service.invoiceId.toString(), actorUserId);
             }
 
             await ProvisioningJob.updateMany(
@@ -166,6 +181,7 @@ export class ServiceAdminService {
             if (service.type === ServiceType.HOSTING) await this.callWhmForHosting(serviceId, 'terminate');
             if (service.type === ServiceType.VPS) await vpsService.applyLifecycleAction(serviceId, ServiceActionType.TERMINATE, { allowUnlinked: true });
             await serviceRepository.updateStatus(serviceId, ServiceStatus.TERMINATED);
+            await publishServiceEnded(serviceId, 'Terminated by staff');
         } else if (action === ServiceAdminAction.DELETE) {
             await ProvisioningJob.deleteMany({ orderItemId: service.orderItemId }).exec();
             await DomainServiceDetails.deleteOne({ serviceId: service._id }).exec();
@@ -173,6 +189,7 @@ export class ServiceAdminService {
             await VpsServiceDetails.deleteOne({ serviceId: service._id }).exec();
             await EmailServiceDetails.deleteOne({ serviceId: service._id }).exec();
             await LicenseServiceDetails.deleteOne({ serviceId: service._id }).exec();
+            await publishServiceEnded(serviceId, 'Service deleted');
             await serviceRepository.deleteById(serviceId);
             const { auditLogSafe } = await import('../../activity-log/activity-log.service');
             auditLogSafe({
@@ -484,8 +501,14 @@ export class ServiceAdminService {
             extra.suspendedAt = null;
             extra.terminatedAt = null;
             extra.cancelledAt = null;
+            extra.meta = withoutSuspension(service.meta);
+        } else if (targetStatus === ServiceStatus.SUSPENDED && service.status !== ServiceStatus.SUSPENDED) {
+            extra.meta = { ...(service.meta || {}), suspensionSource: SuspensionSource.ADMIN, suspendReason: 'Suspended by staff' };
         }
         const updated = await serviceRepository.updateStatus(serviceId, targetStatus, extra as any);
+        if ([ServiceStatus.TERMINATED, ServiceStatus.CANCELLED].includes(targetStatus)) {
+            await publishServiceEnded(serviceId, 'Ended by staff');
+        }
 
         await ServiceAuditLog.create({
             actorUserId,

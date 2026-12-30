@@ -1,4 +1,5 @@
-import { ServiceStatus, ServiceType } from '../../types/enums';
+import OrderItem from '../../../order/order-item.model';
+import { ServiceType } from '../../types/enums';
 import type { IProvisioningProvider, ProvisioningContext, ProvisioningResult } from '../types';
 import { orderService } from '../../../order/order.service';
 
@@ -8,14 +9,15 @@ export class HostingProvisioningProvider implements IProvisioningProvider {
     async provision(ctx: ProvisioningContext): Promise<ProvisioningResult> {
         const { orderItem, order, client } = ctx;
         const clientEmail = (client as any)?.contactEmail || (order as any)?.client?.email || '';
-        const forceCreate = ctx.reprovision || (ctx.service && (ctx.service as any).status === ServiceStatus.PROVISIONING);
+        // Read again: an earlier attempt may have created the account and failed afterwards.
+        const freshItem = (await OrderItem.findById(orderItem._id).lean()) || orderItem;
 
         try {
             const result = await orderService.createHostingAccountForOrderItem(
-                orderItem,
+                freshItem,
                 order,
                 clientEmail,
-                { updateOrderItemMeta: true, sendWelcomeEmail: true, forceCreate: !!forceCreate }
+                { updateOrderItemMeta: true }
             );
 
             return {
@@ -24,6 +26,7 @@ export class HostingProvisioningProvider implements IProvisioningProvider {
                 providerName: 'whm',
                 details: result.details,
                 password: result.password,
+                packageName: result.whmPackageName,
             };
         } catch (err: any) {
             return {

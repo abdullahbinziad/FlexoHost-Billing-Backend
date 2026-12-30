@@ -12,6 +12,8 @@ export type AutomationTaskKey =
     | 'domain-renewals'
     | 'domain-sync'
     | 'trial-lifecycle'
+    | 'payment-check'
+    | 'reconciliation'
     | 'digest-email';
 
 export interface AutomationTaskRegistryItem {
@@ -112,6 +114,22 @@ export function getAutomationTaskRegistry(): AutomationTaskRegistryItem[] {
             description: 'Suspend unpaid hosting trials after their trial end date.',
             intervalMs: config.cron.overdueSuspensionsIntervalMs,
             runOnStart: config.cron.runOnStart,
+        },
+        {
+            key: 'payment-check',
+            label: 'Payment Check',
+            category: 'invoice',
+            description: 'Ask the gateway about payments that were started but never reported back.',
+            intervalMs: config.cron.paymentCheckIntervalMs,
+            runOnStart: true,
+        },
+        {
+            key: 'reconciliation',
+            label: 'Billing Reconciliation',
+            category: 'invoice',
+            description: 'Compare payments, ledger, account credit, invoices and services, and list what does not match.',
+            intervalMs: config.cron.reconciliationIntervalMs,
+            runOnStart: true,
         },
         {
             key: 'digest-email',

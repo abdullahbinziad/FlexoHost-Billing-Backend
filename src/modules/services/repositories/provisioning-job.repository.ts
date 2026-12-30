@@ -33,6 +33,7 @@ export class ProvisioningJobRepository {
         const queuedFilter = {
             status: ProvisioningJobStatus.QUEUED,
             $expr: { $lt: ['$attempts', '$maxAttempts'] },
+            $or: [{ nextAttemptAt: null }, { nextAttemptAt: { $lte: now } }],
         };
         const staleFilter = {
             status: ProvisioningJobStatus.RUNNING,
@@ -76,8 +77,7 @@ export class ProvisioningJobRepository {
             $set: { status, ...extraData }
         };
 
-        // If finishing (success or failed), we clear the lock fields
-        if (status === ProvisioningJobStatus.SUCCESS || status === ProvisioningJobStatus.FAILED) {
+        if (status !== ProvisioningJobStatus.RUNNING) {
             updatePayload.$unset = { lockedAt: 1, lockOwner: 1 };
         }
 
@@ -107,7 +107,7 @@ export class ProvisioningJobRepository {
             id,
             {
                 $set: { status: ProvisioningJobStatus.QUEUED, attempts, lastError: undefined },
-                $unset: { lockedAt: 1, lockOwner: 1 },
+                $unset: { lockedAt: 1, lockOwner: 1, nextAttemptAt: 1 },
             } as any
         ).exec();
     }

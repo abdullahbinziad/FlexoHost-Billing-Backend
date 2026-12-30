@@ -8,6 +8,10 @@ import { AuthRequest } from '../../middlewares/auth';
 import config from '../../config';
 
 class PaymentController {
+    listGateways = catchAsync(async (_req: Request, res: Response) =>
+        ApiResponse.ok(res, 'Payment gateways retrieved', paymentService.listGateways())
+    );
+
     initPayment = catchAsync(async (req: Request, res: Response) => {
         const paymentData: IPaymentInitData = req.body;
 
@@ -58,7 +62,8 @@ class PaymentController {
                 )} hasInvoiceHint=${Boolean(validationData?.value_a)} status=${String(validationData?.status || '')}`
             );
             const result = await paymentService.handlePaymentSuccess(validationData);
-            res.redirect(`${frontendUrl}/invoices/${result.invoiceId}?payment=success&tran_id=${result.tran_id}`);
+            const note = result.creditedToWallet > 0 ? '&credited=1' : '';
+            res.redirect(`${frontendUrl}/invoices/${result.invoiceId}?payment=success&tran_id=${encodeURIComponent(result.tran_id)}${note}`);
         } catch (error) {
             const msg = error instanceof Error ? error.message : 'Payment validation or processing failed';
             logger.warn(`[Payment] Success callback failed: ${msg}`);

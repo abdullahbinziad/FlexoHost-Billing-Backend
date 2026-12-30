@@ -10,6 +10,10 @@ export enum TransactionStatus {
 export enum TransactionType {
     CHARGE = 'CHARGE',
     REFUND = 'REFUND',
+    /** Account credit used on an invoice. The money itself was counted when it arrived. */
+    CREDIT = 'CREDIT',
+    /** A manually recorded payment that staff took back. */
+    REVERSAL = 'REVERSAL',
 }
 
 /** FX snapshot at payment date – do not recalc with current rate */
@@ -29,6 +33,10 @@ export interface IPaymentTransaction {
     type: TransactionType;
     status: TransactionStatus;
     amount: number;
+    /** Part of the amount used on the invoice; the rest went to the customer's wallet. */
+    appliedAmount?: number;
+    recordedManually?: boolean;
+    reversedAt?: Date;
     currency: string;
     /** Explicit payment date (e.g. manual payment date); else createdAt is used */
     paymentDate?: Date;

@@ -2,17 +2,12 @@ import Invoice from './invoice.model';
 import { IInvoice, IInvoiceDocument, InvoiceStatus, InvoiceItemType } from './invoice.interface';
 import ApiError from '../../utils/apiError';
 import { getNextSequence, formatSequenceId } from '../../models/counter.model';
-import { handleInvoicePaid } from '../services/core';
-import serviceLifecycleService from '../services/core/service-lifecycle.service';
 import { buildSort, getPagination } from '../../utils/pagination';
-import PaymentTransaction from '../transaction/transaction.model';
-import { TransactionStatus, TransactionType } from '../transaction/transaction.interface';
-import notificationService from '../notification/notification.service';
-import { adminAlertService } from '../notification/admin-alert.service';
 import { BASE_REPORTING_CURRENCY } from '../../config/currency.config';
 import { buildInvoiceFxSnapshot, fallbackToBase, getRateFromBaseToDisplay } from '../exchange-rate/fx.service';
-import { affiliateService } from '../affiliate/affiliate.service';
 import { sendInvoiceCreatedEmail, sendInvoiceReminderEmail, sendPaymentSuccessEmail } from './invoice-email.service';
+import { OPEN_INVOICE_STATUSES, settlementService } from '../billing/settlement.service';
+import { roundMoney } from '../../utils/money';
 import type { ClientSession } from 'mongoose';
 
 interface CreateInvoiceOptions {
@@ -37,6 +32,32 @@ interface BulkInvoiceActionResult {
     invoiceNumber?: string;
     status: 'success' | 'skipped' | 'failed';
     message: string;
+}
+
+/** Issued amounts change only while the invoice is open, and paid money never by typing a number. */
+function assertAmountsEditable(invoice: IInvoiceDocument, updates: Partial<IInvoice>): void {
+    if (updates.credit !== undefined && roundMoney(updates.credit) !== roundMoney(invoice.credit)) {
+        throw new ApiError(400, 'Use "Add payment" to change the paid amount');
+    }
+    if (OPEN_INVOICE_STATUSES.includes(invoice.status)) {
+        if (updates.currency && updates.currency !== invoice.currency && invoice.credit > 0) {
+            throw new ApiError(400, 'The currency cannot change after a payment');
+        }
+        if (updates.items) {
+            const total = updates.items.reduce((sum, item) => sum + (Number(item.amount) || 0), 0) - (invoice.discount ?? 0);
+            if (roundMoney(Math.max(0, total)) < roundMoney(invoice.credit)) {
+                throw new ApiError(400, 'The new total is lower than what is already paid');
+            }
+        }
+        return;
+    }
+    const shape = (items: any[] = []) =>
+        JSON.stringify(items.map((item) => [item.type || 'HOSTING', item.description || '', roundMoney(item.amount)]));
+    const itemsChanged = updates.items && shape(updates.items) !== shape(invoice.items);
+    const currencyChanged = updates.currency && updates.currency !== invoice.currency;
+    if (itemsChanged || currencyChanged) {
+        throw new ApiError(400, `Amounts of a ${invoice.status.toLowerCase()} invoice cannot be changed. Mark it unpaid first.`);
+    }
 }
 
 class InvoiceService {
@@ -77,11 +98,11 @@ class InvoiceService {
         options: CreateInvoiceOptions = {}
     ): Promise<IInvoiceDocument> {
         // Calculate totals first to ensure validation passes or simple overwrite
-        const subTotal = invoiceData.items?.reduce((acc, item) => acc + item.amount, 0) || 0;
-        const discount = invoiceData.discount ?? 0;
-        const total = Math.max(0, subTotal - discount);
-        const credit = invoiceData.credit || 0;
-        const balanceDue = total - credit;
+        const subTotal = roundMoney(invoiceData.items?.reduce((acc, item) => acc + item.amount, 0) || 0);
+        const discount = roundMoney(invoiceData.discount);
+        const total = roundMoney(Math.max(0, subTotal - discount));
+        if (invoiceData.credit) throw new ApiError(400, 'Create the invoice first, then add the payment');
+        const balanceDue = total;
 
         const invoiceNumber = await this.generateInvoiceNumber();
 
@@ -115,13 +136,16 @@ class InvoiceService {
     }
 
     /**
-     * Delete an invoice (admin only)
+     * "Delete" for staff. An issued invoice stays in the books: it is cancelled and hidden from the
+     * lists, so its number and history are never lost.
      */
-    async deleteInvoice(id: string): Promise<void> {
-        const invoice = await Invoice.findByIdAndDelete(id);
-        if (!invoice) {
-            throw new ApiError(404, 'Invoice not found');
+    async deleteInvoice(id: string, actorUserId?: string): Promise<void> {
+        const invoice = await this.getInvoiceById(id);
+        if (invoice.status === InvoiceStatus.PAID) {
+            throw new ApiError(400, 'A paid invoice cannot be deleted. Mark it unpaid first.');
         }
+        if (invoice.status !== InvoiceStatus.CANCELLED) await settlementService.cancelInvoice(id, actorUserId);
+        await Invoice.updateOne({ _id: id }, { $set: { archivedAt: new Date() } });
     }
 
     /**
@@ -150,56 +174,26 @@ class InvoiceService {
         return invoice;
     }
 
-    /**
-     * Update invoice status (e.g., mark as PAID)
-     * @param id Invoice ID
-     * @param status New status
-     * @returns Updated invoice
-     */
-    async updateInvoiceStatus(id: string, status: InvoiceStatus): Promise<IInvoiceDocument> {
+    /** Change the status by hand. "Paid" records a manual payment for the open balance. */
+    async updateInvoiceStatus(id: string, status: InvoiceStatus, actorUserId?: string): Promise<IInvoiceDocument> {
         const invoice = await this.getInvoiceById(id);
-        const wasPaid = invoice.status === InvoiceStatus.PAID;
+        if (invoice.status === status) return invoice;
 
-        invoice.status = status;
-        if (status === InvoiceStatus.PAID) {
-            invoice.balanceDue = 0;
-            invoice.credit = invoice.total;
-        } else if (status === InvoiceStatus.UNPAID) {
-            invoice.credit = 0;
-            invoice.balanceDue = invoice.total;
+        if (status !== InvoiceStatus.PAID) return settlementService.reopenInvoice(id, { status, actorUserId });
+
+        if (!OPEN_INVOICE_STATUSES.includes(invoice.status)) {
+            throw new ApiError(400, 'A cancelled invoice cannot be paid. Mark it unpaid first.');
         }
-
-        // Persist before provisioning: handleInvoicePaid reloads the invoice from DB and requires PAID + zero balance.
-        await invoice.save();
-        await this.setInvoiceFxSnapshot(invoice);
-
-        if (status === InvoiceStatus.PAID) {
-            // Order / service activation (inline hosting WHM create, jobs for other types)
-            if (invoice.orderId) {
-                await handleInvoicePaid(invoice._id as any);
-            }
-            await serviceLifecycleService.convertTrialServicesForPaidInvoice(invoice._id as any);
-            await serviceLifecycleService.onInvoicePaidUnsuspend(invoice._id as any);
-            await serviceLifecycleService.applyRenewalPayment(invoice._id as any);
-        }
-
-        if (status === InvoiceStatus.PAID) {
-            await affiliateService.processPaidInvoice(invoice._id.toString());
-        } else if (wasPaid) {
-            await affiliateService.reverseCommissionsForInvoice(invoice._id.toString(), `Invoice status changed to ${status}`);
-        }
-
-        if (status === InvoiceStatus.PAID) {
-            sendPaymentSuccessEmail(invoice, {
-                transactionId: 'N/A',
-                amountPaid: invoice.total ?? 0,
-                paymentDate: new Date(),
-                paymentMethodLabel: 'Marked as paid',
-                source: 'system',
-            }).catch(() => {});
-        }
-
-        return invoice;
+        if (invoice.balanceDue <= 0) return settlementService.settleZeroInvoice(id);
+        const result = await settlementService.recordPayment({
+            invoiceId: id,
+            amount: invoice.balanceDue,
+            currency: invoice.currency,
+            gateway: 'manual',
+            source: 'manual',
+            actorUserId,
+        });
+        return result.invoice;
     }
 
     /**
@@ -207,6 +201,8 @@ class InvoiceService {
      */
     async updateInvoice(id: string, updates: Partial<Pick<IInvoice, 'billedTo' | 'invoiceDate' | 'dueDate' | 'items' | 'credit' | 'currency'>>): Promise<IInvoiceDocument> {
         const invoice = await this.getInvoiceById(id);
+        const changesMoney = Boolean(updates.items || updates.currency) || updates.credit !== undefined;
+        if (changesMoney) assertAmountsEditable(invoice, updates);
 
         if (updates.billedTo) {
             if (updates.billedTo.companyName !== undefined) invoice.billedTo.companyName = updates.billedTo.companyName;
@@ -230,10 +226,9 @@ class InvoiceService {
                 meta: item.meta,
             }));
         }
-        if (updates.credit !== undefined) invoice.credit = Number(updates.credit) || 0;
         if (updates.currency) invoice.currency = updates.currency;
 
-        await invoice.save();
+        await invoice.validate();
         await this.setInvoiceFxSnapshot(invoice);
         return invoice;
     }
@@ -288,148 +283,46 @@ class InvoiceService {
         return { sent, message: sent ? 'Reminder sent successfully' : 'Failed to send reminder' };
     }
 
-    /**
-     * Record a manual payment for an invoice (admin only)
-     */
+    /** Record a payment that staff received outside the gateway (bank transfer, cash). */
     async addPayment(
         id: string,
         data: {
-            date: string;
+            date?: string;
             amount: number;
-            paymentMethod: string;
+            paymentMethod?: string;
             transactionFees?: number;
             transactionId?: string;
             sendEmail?: boolean;
-        }
+        },
+        actorUserId?: string
     ): Promise<IInvoiceDocument> {
         const invoice = await this.getInvoiceById(id);
-
-        if (invoice.status === InvoiceStatus.PAID) {
-            throw new ApiError(400, 'Invoice is already paid');
+        if (!OPEN_INVOICE_STATUSES.includes(invoice.status)) {
+            throw new ApiError(400, `Invoice is already ${invoice.status.toLowerCase()}`);
         }
-        if (invoice.status === InvoiceStatus.CANCELLED) {
-            throw new ApiError(400, 'Cannot add payment to cancelled invoice');
-        }
-
-        const amount = Number(data.amount) || 0;
-        if (amount <= 0) {
-            throw new ApiError(400, 'Payment amount must be greater than zero');
-        }
-        if (amount > invoice.balanceDue) {
-            throw new ApiError(400, 'Payment amount cannot exceed balance due');
-        }
-
-        // Increase credit (applied amount) so balanceDue = total - credit is correct after pre-save
-        invoice.credit = (invoice.credit || 0) + amount;
-        invoice.paymentMethod = data.paymentMethod || invoice.paymentMethod;
-
-        const fullyPaid = invoice.balanceDue <= amount;
-        if (fullyPaid) {
-            invoice.status = InvoiceStatus.PAID;
-            invoice.credit = invoice.total;
-        }
-
-        await invoice.save();
-        await this.setInvoiceFxSnapshot(invoice);
-
-        // Record manual payment transaction (with FX snapshot at payment date)
         const paymentDate = data.date ? new Date(data.date) : new Date();
-        const { buildPaymentFxSnapshot } = await import('../exchange-rate/fx.service');
-        const { snapshot: paymentFx, isLegacy: paymentFxLegacy } = await buildPaymentFxSnapshot(
-            amount,
-            invoice.currency,
-            paymentDate
-        );
-        await PaymentTransaction.create({
-            invoiceId: invoice._id,
-            orderId: invoice.orderId,
-            clientId: invoice.clientId as any,
-            userId: undefined,
-            gateway: data.paymentMethod || 'manual',
-            type: TransactionType.CHARGE,
-            status: TransactionStatus.SUCCESS,
-            amount,
+        if (Number.isNaN(paymentDate.getTime())) throw new ApiError(400, 'Invalid payment date');
+
+        const result = await settlementService.recordPayment({
+            invoiceId: id,
+            amount: Number(data.amount) || 0,
             currency: invoice.currency,
-            paymentDate,
-            fxSnapshot: paymentFx,
-            fxSnapshotLegacy: paymentFxLegacy,
+            gateway: data.paymentMethod?.trim() || 'manual',
             externalTransactionId: data.transactionId,
-            gatewayPayload: {
-                date: data.date,
-                transactionFees: data.transactionFees,
-            },
-        });
-
-        adminAlertService.notify({
-            permission: 'notifications:payment_alerts',
-            category: 'payment',
-            severity: fullyPaid ? 'medium' : 'low',
+            paymentDate,
+            gatewayPayload: { date: data.date, transactionFees: data.transactionFees },
             source: 'manual',
-            title: `Manual payment recorded - ${invoice.invoiceNumber}`,
-            message: `Manual payment of ${amount} ${invoice.currency} was recorded via ${data.paymentMethod}.`,
-            linkPath: `/admin/billing/invoices/${invoice._id.toString()}`,
-            linkLabel: 'View invoice',
-            clientId: invoice.clientId?.toString?.(),
-            invoiceId: invoice._id.toString(),
-            orderId: invoice.orderId?.toString?.(),
-            meta: {
-                amount,
-                paymentMethod: data.paymentMethod,
-                fullyPaid,
-                transactionId: data.transactionId ? '[REDACTED]' : undefined,
-            },
-        }).catch(() => undefined);
-
-        if (fullyPaid) {
-            if (invoice.orderId) {
-                await handleInvoicePaid(invoice._id as any);
-            }
-            await affiliateService.processPaidInvoice(invoice._id.toString());
-            await serviceLifecycleService.convertTrialServicesForPaidInvoice(invoice._id as any);
-            await serviceLifecycleService.onInvoicePaidUnsuspend(invoice._id as any);
-            await serviceLifecycleService.applyRenewalPayment(invoice._id as any);
-
-            // Notify user about manual payment
-            await notificationService.create({
-                userId: invoice.clientId as any,
-                clientId: invoice.clientId as any,
-                category: 'billing',
-                title: `Payment recorded for Invoice ${invoice.invoiceNumber}`,
-                message: `A payment of ${amount} ${invoice.currency} has been recorded (${data.paymentMethod}).`,
-                linkPath: `/invoices/${invoice._id.toString()}`,
-                linkLabel: 'View invoice',
-                meta: {
-                    invoiceId: invoice._id.toString(),
-                    transactionId: data.transactionId,
-                },
-            });
-
-            if (data.sendEmail !== false) {
-                sendPaymentSuccessEmail(invoice, {
-                    transactionId: data.transactionId || 'N/A',
-                    amountPaid: amount,
-                    paymentDate,
-                    paymentMethodLabel: data.paymentMethod || 'Manual',
-                    source: 'manual',
-                }).catch(() => {});
-            }
+            sendEmail: data.sendEmail,
+            rejectOverpayment: true,
+            actorUserId,
+        });
+        if (result.outcome === 'duplicate') {
+            throw new ApiError(409, 'This transaction ID is already recorded for this payment method');
         }
-
-        // Only send a separate partial-payment receipt when requested and the invoice is not fully paid.
-        if (data.sendEmail && !fullyPaid) {
-            sendPaymentSuccessEmail(invoice, {
-                transactionId: data.transactionId || 'N/A',
-                amountPaid: amount,
-                paymentDate,
-                paymentMethodLabel: data.paymentMethod || 'Manual',
-                source: 'manual',
-            }).catch(() => {});
-        }
-
-        return invoice;
+        return result.invoice;
     }
 
-    async bulkAction(input: BulkInvoiceActionInput): Promise<{
+    async bulkAction(input: BulkInvoiceActionInput, actorUserId?: string): Promise<{
         action: BulkInvoiceAction;
         total: number;
         successCount: number;
@@ -474,7 +367,7 @@ class InvoiceService {
                     }
                     const amount = Number(invoice.balanceDue ?? invoice.total ?? 0);
                     if (amount <= 0) {
-                        await this.updateInvoiceStatus(invoiceId, InvoiceStatus.PAID);
+                        await this.updateInvoiceStatus(invoiceId, InvoiceStatus.PAID, actorUserId);
                     } else {
                         await this.addPayment(invoiceId, {
                             date: input.paymentDate || new Date().toISOString(),
@@ -484,7 +377,7 @@ class InvoiceService {
                                 ? `${input.transactionIdPrefix}-${invoice.invoiceNumber}`
                                 : undefined,
                             sendEmail: input.sendEmail,
-                        });
+                        }, actorUserId);
                     }
                     results.push({ invoiceId, invoiceNumber, status: 'success', message: 'Invoice marked as paid' });
                     continue;
@@ -495,7 +388,7 @@ class InvoiceService {
                         results.push({ invoiceId, invoiceNumber, status: 'skipped', message: 'Invoice is already unpaid' });
                         continue;
                     }
-                    await this.updateInvoiceStatus(invoiceId, InvoiceStatus.UNPAID);
+                    await this.updateInvoiceStatus(invoiceId, InvoiceStatus.UNPAID, actorUserId);
                     results.push({ invoiceId, invoiceNumber, status: 'success', message: 'Invoice marked as unpaid' });
                     continue;
                 }
@@ -505,7 +398,7 @@ class InvoiceService {
                         results.push({ invoiceId, invoiceNumber, status: 'skipped', message: 'Invoice is already cancelled' });
                         continue;
                     }
-                    await this.updateInvoiceStatus(invoiceId, InvoiceStatus.CANCELLED);
+                    await this.updateInvoiceStatus(invoiceId, InvoiceStatus.CANCELLED, actorUserId);
                     results.push({ invoiceId, invoiceNumber, status: 'success', message: 'Invoice marked as cancelled' });
                     continue;
                 }
@@ -541,6 +434,7 @@ class InvoiceService {
         const { page: safePage, limit: safeLimit, skip } = getPagination({ page, limit });
         const sort = buildSort(sortBy, sortOrder);
 
+        if (filters.archivedAt === undefined) filters = { ...filters, archivedAt: null };
         const invoices = await Invoice.find(filters).sort(sort).skip(skip).limit(safeLimit);
         const totalCounts = await Invoice.countDocuments(filters);
 
@@ -568,26 +462,37 @@ class InvoiceService {
         displayFxRate?: number;
         displayTotals?: { totalRevenue: number; unpaid: number };
     }> {
-        const paid = await Invoice.find({ status: InvoiceStatus.PAID })
-            .select('total totalInBase currency balanceDue balanceDueInBase fxSnapshot fxSnapshotLegacy')
-            .lean();
-        const unpaid = await Invoice.find({ status: { $in: [InvoiceStatus.UNPAID, InvoiceStatus.OVERDUE] } })
-            .select('balanceDue balanceDueInBase currency fxSnapshot fxSnapshotLegacy')
-            .lean();
-
-        let hasLegacyData = false;
-        const totalRevenueInBase = paid.reduce((sum, doc) => {
-            const inBase = doc.totalInBase ?? doc.fxSnapshot?.totalInBase;
-            if (inBase != null) return sum + inBase;
-            hasLegacyData = true;
-            return sum + fallbackToBase(doc.total ?? 0, doc.currency ?? '');
-        }, 0);
-        const unpaidInBase = unpaid.reduce((sum, doc) => {
-            const inBase = doc.balanceDueInBase ?? doc.fxSnapshot?.balanceDueInBase;
-            if (inBase != null) return sum + inBase;
-            hasLegacyData = true;
-            return sum + fallbackToBase(doc.balanceDue ?? 0, doc.currency ?? '');
-        }, 0);
+        // Sums run in the database. Rows without a stored base amount (old data) come back per currency.
+        const sum = async (statuses: InvoiceStatus[], amount: 'total' | 'balanceDue') => {
+            const inBase = { $ifNull: [`$${amount}InBase`, `$fxSnapshot.${amount}InBase`] };
+            const rows = await Invoice.aggregate([
+                { $match: { status: { $in: statuses } } },
+                { $project: { currency: 1, amount: `$${amount}`, inBase } },
+                {
+                    $group: {
+                        _id: { $cond: [{ $isNumber: '$inBase' }, null, '$currency'] },
+                        count: { $sum: 1 },
+                        inBase: { $sum: '$inBase' },
+                        amount: { $sum: '$amount' },
+                    },
+                },
+            ]);
+            return rows.reduce(
+                (acc, row) => ({
+                    count: acc.count + row.count,
+                    total: acc.total + (row._id === null ? row.inBase : fallbackToBase(row.amount, row._id)),
+                    legacy: acc.legacy || row._id !== null,
+                }),
+                { count: 0, total: 0, legacy: false }
+            );
+        };
+        const [paid, unpaid] = await Promise.all([
+            sum([InvoiceStatus.PAID], 'total'),
+            sum(OPEN_INVOICE_STATUSES, 'balanceDue'),
+        ]);
+        const totalRevenueInBase = paid.total;
+        const unpaidInBase = unpaid.total;
+        const hasLegacyData = paid.legacy || unpaid.legacy;
 
         const round2 = (n: number) => Math.round(n * 100) / 100;
         const result: {
@@ -604,8 +509,8 @@ class InvoiceService {
             baseCurrency: BASE_REPORTING_CURRENCY,
             totalRevenueInBase: round2(totalRevenueInBase),
             unpaidInBase: round2(unpaidInBase),
-            paidCount: paid.length,
-            unpaidCount: unpaid.length,
+            paidCount: paid.count,
+            unpaidCount: unpaid.count,
             hasLegacyData,
         };
 

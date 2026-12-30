@@ -1,13 +1,8 @@
 import app from './app';
 import config from './config';
 import connectDB from './config/database';
-import { refreshDomainSystemSettingsCache } from './modules/domain/domain-system-settings.service';
-import { automationScheduler } from './modules/services/jobs/automation.scheduler';
-import { getBillingSettings } from './modules/billing-settings/billing-settings.service';
-import { setRuntimeBdtRateToBase } from './modules/exchange-rate/runtime-fx-rate.service';
-import { ensureUserProviderIndex } from './modules/user/user-index.migration';
-import { serverGroupService } from './modules/server/server-group.service';
-import { serverService } from './modules/server/server.service';
+import { prepareDatabase } from './config/startup';
+import { startJobs, stopJobs } from './modules/services/jobs/start-jobs';
 import logger from './utils/logger';
 
 const UNSAFE_SECRETS = ['your-super-secret', 'change-this-in-production', 'change-in-production', 'dev-secret', 'secret'];
@@ -26,13 +21,9 @@ const startServer = async () => {
     try {
         validateSecrets();
         await connectDB();
-        await ensureUserProviderIndex();
-        await serverGroupService.ensureGroups();
-        await serverService.sealLegacyPasswords();
-        const billingSettings = await getBillingSettings();
-        setRuntimeBdtRateToBase(billingSettings.exchangeRateBdt);
-        await refreshDomainSystemSettingsCache();
-        automationScheduler.start();
+        await prepareDatabase();
+        if (config.jobs.runInApi) startJobs();
+        else logger.info('[Jobs] Background jobs are off here; the worker process runs them');
 
         // Start server
         const server = app.listen(config.port, () => {
@@ -67,9 +58,11 @@ const startServer = async () => {
         // Graceful shutdown
         process.on('SIGTERM', () => {
             logger.info('👋 SIGTERM RECEIVED. Shutting down gracefully');
-            automationScheduler.stop();
-            server.close(() => {
+            const jobsStopped = stopJobs();
+            server.close(async () => {
+                await jobsStopped.catch(() => undefined);
                 logger.info('💥 Process terminated!');
+                process.exit(0);
             });
         });
 

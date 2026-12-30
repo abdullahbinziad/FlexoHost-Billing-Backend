@@ -67,6 +67,11 @@ export interface IInvoice {
     balanceDueInBase?: number;
     orderId?: Types.ObjectId;
     paymentMethod?: string;
+    paidAt?: Date;
+    cancelledAt?: Date;
+    archivedAt?: Date;
+    /** How often a payment was taken off this invoice; keeps ledger keys unique. */
+    releaseCount?: number;
     createdAt?: Date;
     updatedAt?: Date;
 }

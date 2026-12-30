@@ -1,257 +1,288 @@
-import ServiceActionJob from '../models/service-action-job.model';
+import crypto from 'crypto';
+import ServiceActionJob, { IServiceActionJob } from '../models/service-action-job.model';
+import ServiceAuditLog, { ServiceAdminAction } from '../models/service-audit-log.model';
 import Service from '../service.model';
 import Client from '../../client/client.model';
-import { ProvisioningJobStatus, ServiceActionType, ServiceType } from '../types/enums';
-import {
-    hostingPanelProvider,
-    emailProvider,
-    licenseProvider
-} from '../providers/stubs';
+import Invoice from '../../invoice/invoice.model';
+import { InvoiceStatus } from '../../invoice/invoice.interface';
+import { ProvisioningJobStatus, ServiceActionType, ServiceStatus, ServiceType, SuspensionSource } from '../types/enums';
+import { emailProvider, licenseProvider } from '../providers/stubs';
 import { hostingDetailsRepository } from '../repositories';
+import serviceLifecycleService from '../core/service-lifecycle.service';
 import { vpsService } from '../core/vps.service';
 import { serverService } from '../../server/server.service';
 import * as emailService from '../../email/email.service';
+import { eventBus } from '../../events/event-bus';
+import { DomainEventType } from '../../events/domain-event.model';
+import { auditLogSafe } from '../../activity-log/activity-log.service';
+import { adminAlertService } from '../../notification/admin-alert.service';
+import { nextAttemptAfter } from '../../../utils/backoff';
+import { escapeHtml } from '../../../utils/string.util';
+import { withTransaction } from '../../../utils/transaction';
 import config from '../../../config';
 import logger from '../../../utils/logger';
-import crypto from 'crypto';
-import { adminAlertService } from '../../notification/admin-alert.service';
+
+const STALE_LOCK_MS = 5 * 60 * 1000;
+const BATCH_SIZE = 50;
+
+const SERVICE_LABELS: Record<string, string> = {
+    [ServiceType.HOSTING]: 'Hosting Service',
+    [ServiceType.VPS]: 'VPS',
+    [ServiceType.EMAIL]: 'Email Service',
+    [ServiceType.LICENSE]: 'License',
+    [ServiceType.DOMAIN]: 'Domain',
+};
+
+const eventName = (type: string, change: 'suspended' | 'unsuspended' | 'terminated'): string => {
+    if (change !== 'terminated') return `service_${change}`;
+    if (type === ServiceType.HOSTING) return 'hosting_terminated';
+    return type === ServiceType.VPS ? 'vps_terminated' : 'service_terminated';
+};
 
 export class ServiceActionWorker {
-    async processQueuedJobs() {
-        const lockDurationMs = 5 * 60 * 1000;
-        const lockOwner = crypto.randomBytes(16).toString('hex');
-        const now = new Date();
-        const staleLockThreshold = new Date(now.getTime() - lockDurationMs);
-
-        // Find QUEUED jobs or stale RUNNING ones
-        const jobsToLock = await ServiceActionJob.find({
-            $or: [
-                {
-                    status: ProvisioningJobStatus.QUEUED,
-                    $expr: { $lt: ['$attempts', '$maxAttempts'] }
-                },
-                {
-                    status: ProvisioningJobStatus.RUNNING,
-                    lockedAt: { $lt: staleLockThreshold }
-                }
-            ]
-        })
-            .sort({ createdAt: 1 })
-            .limit(10)
-            .lean()
-            .exec();
-
-        if (jobsToLock.length === 0) return 0;
-
-        const jobIds = jobsToLock.map(j => j._id);
-
-        await ServiceActionJob.updateMany(
-            { _id: { $in: jobIds } },
-            {
-                $set: {
-                    status: ProvisioningJobStatus.RUNNING,
-                    lockedAt: now,
-                    lockOwner
-                },
-                $inc: { attempts: 1 }
-            }
-        ).exec();
-
-        const lockedJobs = await ServiceActionJob.find({ lockOwner, lockedAt: now }).exec();
-
-        for (const job of lockedJobs) {
-            try {
-                await this.processSingleActionJob(job);
-
-                job.status = ProvisioningJobStatus.SUCCESS;
-                job.lockedAt = undefined;
-                job.lockOwner = undefined;
-                await job.save();
-
-            } catch (err: any) {
-                job.lastError = err.message || 'Unknown error executing action';
-                if (job.attempts >= job.maxAttempts) {
-                    job.status = ProvisioningJobStatus.FAILED;
-                } else {
-                    job.status = ProvisioningJobStatus.QUEUED;
-                }
-                job.lockedAt = undefined;
-                job.lockOwner = undefined;
-                await job.save();
-                if (job.status === ProvisioningJobStatus.FAILED) {
-                    adminAlertService.notify({
-                        permission: 'notifications:service_alerts',
-                        category: 'service',
-                        severity: 'high',
-                        source: 'cron',
-                        title: `Service action failed - ${job.action}`,
-                        message: `${job.action} failed for service ${job.serviceId}: ${job.lastError}`,
-                        linkPath: '/admin/automation',
-                        linkLabel: 'Open automation monitor',
-                        serviceId: job.serviceId?.toString?.(),
-                        invoiceId: job.invoiceId?.toString?.(),
-                        email: {
-                            subject: `[Service Alert] ${job.action} failed`,
-                            html: `<p><strong>Service action failed</strong></p><p>Action: ${job.action}</p><p>Service: ${job.serviceId}</p><p>Error: ${job.lastError}</p>`,
-                            text: `Service action failed. Action: ${job.action}. Service: ${job.serviceId}. Error: ${job.lastError}`,
-                        },
-                        meta: {
-                            action: job.action,
-                            jobId: job._id?.toString?.(),
-                            error: job.lastError,
-                        },
-                    }).catch((alertErr: any) => {
-                        logger.warn('[ServiceAction] Admin failure alert failed:', alertErr?.message || alertErr);
-                    });
-                }
-            }
+    async processQueuedJobs(): Promise<number> {
+        let processed = 0;
+        while (processed < BATCH_SIZE) {
+            const job = await this.claim();
+            if (!job) break;
+            await this.run(job);
+            processed += 1;
         }
-
-        return lockedJobs.length;
+        return processed;
     }
 
-    private async processSingleActionJob(job: any) {
-        const service = await Service.findById(job.serviceId);
-        if (!service) {
-            // Service might have been explicitly deleted, abort gracefully.
-            return;
-        }
+    private claim(): Promise<IServiceActionJob | null> {
+        const now = new Date();
+        return ServiceActionJob.findOneAndUpdate(
+            {
+                $or: [
+                    {
+                        status: ProvisioningJobStatus.QUEUED,
+                        $and: [{ $or: [{ nextAttemptAt: { $lte: now } }, { nextAttemptAt: { $exists: false } }, { nextAttemptAt: null }] }],
+                    },
+                    { status: ProvisioningJobStatus.RUNNING, lockedAt: { $lt: new Date(now.getTime() - STALE_LOCK_MS) } },
+                ],
+            },
+            {
+                $set: { status: ProvisioningJobStatus.RUNNING, lockedAt: now, lockOwner: crypto.randomUUID() },
+                $inc: { attempts: 1 },
+            },
+            { new: true, sort: { createdAt: 1 } }
+        ).exec();
+    }
 
+    private async run(job: IServiceActionJob): Promise<void> {
+        const finish = (status: ProvisioningJobStatus, extra: Record<string, unknown> = {}, keepActive = false) =>
+            ServiceActionJob.updateOne(
+                { _id: job._id, lockOwner: job.lockOwner },
+                { $set: { status, ...extra }, $unset: { lockedAt: 1, lockOwner: 1, ...(!keepActive && { activeKey: 1 }) } }
+            );
+        try {
+            const service = await Service.findById(job.serviceId);
+            const skip = service ? await this.reasonToSkip(job, service) : 'Service no longer exists';
+            if (!service || skip) {
+                await finish(ProvisioningJobStatus.CANCELLED, { lastError: skip });
+                return;
+            }
+            await this.executeOnServer(job, service);
+            await this.saveResult(job, service);
+            await this.undoLateSuspend(job);
+            await finish(ProvisioningJobStatus.SUCCESS);
+        } catch (error: any) {
+            const lastError = error?.message || 'Unknown error executing action';
+            logger.warn(`[ServiceAction] ${job.action} for ${job.serviceId} failed (attempt ${job.attempts}): ${lastError}`);
+            const gaveUp = job.attempts >= job.maxAttempts;
+            await finish(
+                gaveUp ? ProvisioningJobStatus.FAILED : ProvisioningJobStatus.QUEUED,
+                { lastError, nextAttemptAt: nextAttemptAfter(job.attempts) },
+                !gaveUp
+            );
+            if (gaveUp) this.alertFailure(job, lastError);
+        }
+    }
+
+    /** The world may have changed while the job was waiting, for example because the customer paid. */
+    private async reasonToSkip(job: IServiceActionJob, service: any): Promise<string | undefined> {
+        if ([ServiceStatus.TERMINATED, ServiceStatus.CANCELLED].includes(service.status)) return `Service is ${service.status}`;
+        if (job.action === ServiceActionType.UNSUSPEND) {
+            return service.status === ServiceStatus.SUSPENDED ? undefined : `Service is ${service.status}`;
+        }
+        if (job.action === ServiceActionType.SUSPEND) {
+            if (service.status !== ServiceStatus.ACTIVE) return `Service is ${service.status}`;
+            if (job.source !== SuspensionSource.ADMIN && job.invoiceId) {
+                const invoice = await Invoice.findById(job.invoiceId).select('status').lean();
+                if (!invoice || invoice.status === InvoiceStatus.PAID || (invoice.status === InvoiceStatus.CANCELLED && job.source === SuspensionSource.BILLING)) {
+                    return 'Invoice is no longer due';
+                }
+            }
+            return undefined;
+        }
+        // Terminating for non-payment is only right while the service is still suspended for it.
+        if (job.source && job.source !== SuspensionSource.ADMIN && service.status !== ServiceStatus.SUSPENDED) {
+            return `Service is ${service.status}`;
+        }
+        return undefined;
+    }
+
+    private async executeOnServer(job: IServiceActionJob, service: any): Promise<void> {
         const remoteId = service.provisioning?.remoteId;
-
-        // HOSTING uses hosting details (serverId, accountUsername); DOMAIN has no remote action.
-        if (!remoteId && service.type !== ServiceType.DOMAIN && service.type !== ServiceType.HOSTING && service.type !== ServiceType.VPS) {
-            throw new Error('Service missing remoteId to execute action');
-        }
-
         switch (service.type) {
             case ServiceType.HOSTING:
-                await this.executeHostingAction(job, service);
-                break;
+                return this.executeHostingAction(job, service);
             case ServiceType.VPS:
-                await vpsService.applyLifecycleAction(service._id.toString(), job.action);
-                break;
+                return vpsService.applyLifecycleAction(service._id.toString(), job.action);
             case ServiceType.EMAIL:
-                if (job.action === ServiceActionType.SUSPEND) await emailProvider.suspendPlan(remoteId as string);
-                if (job.action === ServiceActionType.UNSUSPEND) await emailProvider.restorePlan(remoteId as string);
-                if (job.action === ServiceActionType.TERMINATE) await emailProvider.cancelPlan(remoteId as string);
-                break;
+                if (!remoteId) return;
+                if (job.action === ServiceActionType.SUSPEND) await emailProvider.suspendPlan(remoteId);
+                if (job.action === ServiceActionType.UNSUSPEND) await emailProvider.restorePlan(remoteId);
+                if (job.action === ServiceActionType.TERMINATE) await emailProvider.cancelPlan(remoteId);
+                return;
             case ServiceType.LICENSE:
-                if (job.action === ServiceActionType.SUSPEND) await licenseProvider.disableLicense(remoteId as string);
-                if (job.action === ServiceActionType.UNSUSPEND) await licenseProvider.enableLicense(remoteId as string);
-                if (job.action === ServiceActionType.TERMINATE) {
-                    // Typical terminology varies, we disable for termination in stub contexts.
-                    await licenseProvider.disableLicense(remoteId as string);
-                }
-                break;
-            case ServiceType.DOMAIN:
-                // Typically Lock DNS / Extensible Provider Action.
-                // We'll mock silent success for domains
-                break;
-            default:
-                throw new Error('Unsupported ServiceType mapped in ActionWorker');
-        }
-
-        // Send service.suspended email after successful SUSPEND action
-        if (job.action === ServiceActionType.SUSPEND) {
-            this.sendSuspendedEmail(service, job).catch((err) =>
-                logger.warn('[ServiceAction] Failed to send suspended email:', err?.message)
-            );
+                if (!remoteId) return;
+                if (job.action === ServiceActionType.UNSUSPEND) await licenseProvider.enableLicense(remoteId);
+                else await licenseProvider.disableLicense(remoteId);
+                return;
+            default: // domains, SSL: nothing to do on a server
         }
     }
 
-    /**
-     * Execute suspend/unsuspend/terminate for HOSTING via real WHM API.
-     * Uses hosting details (serverId, accountUsername) to call the correct server.
-     */
-    private async executeHostingAction(job: any, service: any): Promise<void> {
+    private async executeHostingAction(job: IServiceActionJob, service: any): Promise<void> {
         const details = await hostingDetailsRepository.findByServiceId(service._id.toString());
-        if (!details?.serverId || !details?.accountUsername) {
-            logger.warn(`[ServiceAction] Hosting service ${service._id} has no serverId or accountUsername, falling back to stub`);
-            const remoteId = service.provisioning?.remoteId || details?.accountUsername;
-            if (remoteId) {
-                if (job.action === ServiceActionType.SUSPEND) await hostingPanelProvider.suspendAccount(remoteId, 'Automated Suspension');
-                if (job.action === ServiceActionType.UNSUSPEND) await hostingPanelProvider.unsuspendAccount(remoteId);
-                if (job.action === ServiceActionType.TERMINATE) await hostingPanelProvider.terminateAccount(remoteId);
-            }
+        const username = details?.accountUsername;
+        if (!details?.serverId && !username) {
+            logger.warn(`[ServiceAction] Hosting service ${service._id} is not linked to a server; only the status changes.`);
             return;
         }
-
+        if (!details?.serverId || !username) {
+            throw new Error('Hosting service has no linked server or cPanel username');
+        }
         const client = await serverService.getWhmClient(details.serverId.toString());
-        if (!client) {
-            throw new Error(`WHM client unavailable for server ${details.serverId}. Configure API token in Admin → Servers.`);
+        if (!client) throw new Error(`WHM client unavailable for server ${details.serverId}. Configure API token in Admin → Servers.`);
+
+        if (job.action === ServiceActionType.SUSPEND) await client.suspendAccount(username, job.reason || 'Automated Suspension');
+        else if (job.action === ServiceActionType.UNSUSPEND) await client.unsuspendAccount(username);
+        else await client.terminateAccount(username);
+        logger.info(`[ServiceAction] WHM ${job.action} ${username} for service ${service._id}`);
+    }
+
+    private async saveResult(job: IServiceActionJob, service: any): Promise<void> {
+        const now = new Date();
+        const before = { status: service.status, suspendedAt: service.suspendedAt, reason: service.meta?.suspendReason };
+        const set: Record<string, unknown> = {};
+        const unset: Record<string, 1> = {};
+        let change: 'suspended' | 'unsuspended' | 'terminated';
+
+        if (job.action === ServiceActionType.SUSPEND) {
+            change = 'suspended';
+            Object.assign(set, {
+                status: ServiceStatus.SUSPENDED,
+                suspendedAt: now,
+                'meta.suspensionSource': job.source ?? SuspensionSource.ADMIN,
+                'meta.suspendReason': job.reason || 'Automated suspension',
+            });
+            if (job.source === SuspensionSource.TRIAL) set['meta.trialSuspendedAt'] = now.toISOString();
+            unset['meta.autoSuspendAt'] = 1; // otherwise lifting the suspension would only last until the next run
+        } else if (job.action === ServiceActionType.UNSUSPEND) {
+            change = 'unsuspended';
+            Object.assign(set, { status: ServiceStatus.ACTIVE, 'meta.unsuspendedAt': now });
+            Object.assign(unset, { suspendedAt: 1, 'meta.suspendReason': 1, 'meta.suspensionSource': 1, 'meta.trialSuspendedAt': 1 });
+        } else {
+            change = 'terminated';
+            Object.assign(set, { status: ServiceStatus.TERMINATED, terminatedAt: now });
+            unset['meta.autoTerminateAt'] = 1;
         }
 
-        const username = details.accountUsername;
-        if (job.action === ServiceActionType.SUSPEND) {
-            await client.suspendAccount(username, 'Automated Suspension');
-            logger.info(`[ServiceAction] WHM suspended account ${username} for service ${service._id}`);
-        } else if (job.action === ServiceActionType.UNSUSPEND) {
-            await client.unsuspendAccount(username);
-            logger.info(`[ServiceAction] WHM unsuspended account ${username} for service ${service._id}`);
-            const { auditLogSafe } = await import('../../activity-log/activity-log.service');
-            auditLogSafe({
-                message: `cPanel account ${username} auto-unsuspended via WHM after invoice paid`,
-                type: 'service_unsuspended',
-                category: 'service',
-                actorType: 'system',
-                source: 'cron',
-                clientId: (service.clientId as any)?.toString?.(),
-                serviceId: service._id.toString(),
-                meta: { action: 'UNSUSPEND', accountUsername: username, invoiceId: job.invoiceId?.toString?.() },
-            });
-        } else if (job.action === ServiceActionType.TERMINATE) {
-            await client.terminateAccount(username);
-            logger.info(`[ServiceAction] WHM terminated account ${username} for service ${service._id}`);
+        await withTransaction(async (session) => {
+            await Service.updateOne({ _id: service._id }, { $set: set, ...(Object.keys(unset).length && { $unset: unset }) }, { session });
+            await ServiceAuditLog.create(
+                [
+                    {
+                        clientId: service.clientId,
+                        serviceId: service._id,
+                        action: ServiceAdminAction[job.action],
+                        beforeSnapshot: before,
+                        afterSnapshot: { status: set.status, reason: job.reason, invoiceId: job.invoiceId },
+                    },
+                ],
+                { session }
+            );
+            if (change === 'terminated') {
+                await eventBus.publish(DomainEventType.SERVICE_ENDED, service._id, { reason: job.reason }, session);
+            }
+        });
+        eventBus.kick();
+
+        auditLogSafe({
+            message: `Service ${service.serviceNumber || service._id} ${change}${job.reason ? `: ${job.reason}` : ''}`,
+            type: eventName(service.type, change) as any,
+            category: 'service',
+            actorType: 'system',
+            source: 'cron',
+            clientId: service.clientId?.toString(),
+            serviceId: service._id.toString(),
+            invoiceId: job.invoiceId?.toString(),
+        });
+        if (change !== 'unsuspended') {
+            this.emailCustomer(change, service, job, String(set['meta.suspendReason'] || job.reason || service.meta?.suspendReason || 'Unpaid invoice'))
+                .catch((error) => logger.warn(`[ServiceAction] ${change} email failed: ${error?.message || error}`));
         }
     }
 
-    private async sendSuspendedEmail(service: any, job: any): Promise<void> {
-        const client = await Client.findById(service.clientId).select('contactEmail firstName lastName').lean();
-        if (!client) return;
-        const clientEmail = (client as any).contactEmail;
-        if (!clientEmail) return;
+    /** The customer may pay in the seconds in which the server suspends the account. */
+    private async undoLateSuspend(job: IServiceActionJob): Promise<void> {
+        if (job.action !== ServiceActionType.SUSPEND || job.source === SuspensionSource.ADMIN || !job.invoiceId) return;
+        const invoice = await Invoice.findById(job.invoiceId).select('status').lean();
+        if (invoice?.status === InvoiceStatus.PAID) await serviceLifecycleService.onInvoicePaidUnsuspend(invoice._id as any);
+    }
 
-        const customerName = [((client as any).firstName || '').trim(), ((client as any).lastName || '').trim()]
-            .filter(Boolean).join(' ') || 'Customer';
+    private alertFailure(job: IServiceActionJob, lastError: string): void {
+        const message = `${job.action} failed for service ${job.serviceId}: ${lastError}`;
+        adminAlertService.notify({
+            permission: 'notifications:service_alerts',
+            category: 'service',
+            severity: 'high',
+            source: 'cron',
+            title: `Service action failed - ${job.action}`,
+            message,
+            linkPath: '/admin/automation',
+            linkLabel: 'Open automation monitor',
+            serviceId: job.serviceId?.toString(),
+            invoiceId: job.invoiceId?.toString(),
+            email: { subject: `[Service Alert] ${job.action} failed`, html: `<p>${escapeHtml(message)}</p>`, text: message },
+            meta: { action: job.action, jobId: String(job._id), error: lastError },
+        }).catch((error: any) => logger.warn('[ServiceAction] Admin failure alert failed:', error?.message || error));
+    }
 
-        const serviceTypeLabels: Record<string, string> = {
-            [ServiceType.HOSTING]: 'Hosting Service',
-            [ServiceType.VPS]: 'VPS',
-            [ServiceType.EMAIL]: 'Email Service',
-            [ServiceType.LICENSE]: 'License',
-            [ServiceType.DOMAIN]: 'Domain',
-        };
-        const serviceName = serviceTypeLabels[service.type] || 'Service';
-        const serviceIdentifier = service.serviceNumber || service._id?.toString() || 'N/A';
-        const suspensionReason = (service.meta as any)?.suspendReason || 'Unpaid invoice';
+    private async emailCustomer(change: 'suspended' | 'terminated', service: any, job: IServiceActionJob, reason: string): Promise<void> {
+        const client: any = await Client.findById(service.clientId)
+            .select('contactEmail firstName lastName user')
+            .populate('user', 'email')
+            .lean();
+        const to = client?.contactEmail || client?.user?.email;
+        if (!to) return;
 
         const baseUrl = config.frontendUrl.replace(/\/$/, '');
-        const restoreActionUrl = job.invoiceId
-            ? `${baseUrl}/invoices/${job.invoiceId}/pay`
-            : `${baseUrl}/client`;
-        const supportUrl = `${baseUrl}/support`;
-
+        const common = {
+            customerName: [client.firstName, client.lastName].filter(Boolean).join(' ').trim() || 'Customer',
+            serviceName: SERVICE_LABELS[service.type] || 'Service',
+            serviceIdentifier: service.serviceNumber || String(service._id),
+            supportUrl: `${baseUrl}/tickets/new`,
+        };
         await emailService.sendTemplatedEmail({
-            to: clientEmail,
-            templateKey: 'service.suspended',
-            props: {
-                customerName,
-                serviceName,
-                serviceIdentifier,
-                suspensionReason,
-                restoreActionUrl,
-                supportUrl,
-            },
+            to,
+            templateKey: change === 'suspended' ? 'service.suspended' : 'service.terminated',
+            props: change === 'suspended'
+                ? { ...common, suspensionReason: reason, restoreActionUrl: job.invoiceId ? `${baseUrl}/invoices/${job.invoiceId}` : `${baseUrl}/hosting` }
+                : { ...common, terminationReason: reason, restoreInfoUrl: `${baseUrl}/hosting` },
             logContext: {
-                clientId: client._id?.toString?.(),
-                serviceId: service._id?.toString?.(),
+                clientId: client._id?.toString(),
+                serviceId: service._id?.toString(),
                 source: 'system',
                 actorType: 'system',
-                emailType: 'service.suspended',
-                bodyPreview: `Service suspended: ${serviceIdentifier}`,
+                emailType: `service.${change}`,
+                bodyPreview: `Service ${change}: ${common.serviceIdentifier}`,
             },
-        });
+        } as any);
     }
 }
 

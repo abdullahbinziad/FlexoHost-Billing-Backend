@@ -1,306 +1,331 @@
 import mongoose from 'mongoose';
 import Service from '../service.model';
 import Invoice from '../../invoice/invoice.model';
-import ServiceActionJob from '../models/service-action-job.model';
 import RenewalLedger from '../models/renewal-ledger.model';
-import ServiceAuditLog from '../models/service-audit-log.model';
 import DomainServiceDetails from '../models/domain-details.model';
 import DomainRenewalJob from '../models/domain-renewal-job.model';
 import { ServiceStatus, ServiceActionType, ProvisioningJobStatus, BillingCycle, ServiceType } from '../types/enums';
-import { addBillingCycleToDate } from '../utils/billing-cycle.util';
+import { addBillingCycles, addBillingCycleToDate } from '../utils/billing-cycle.util';
 import { InvoiceStatus } from '../../invoice/invoice.interface';
+import { getBillingSettings } from '../../billing-settings/billing-settings.service';
+import { adminAlertService } from '../../notification/admin-alert.service';
 import { auditLogSafe } from '../../activity-log/activity-log.service';
+import { withTransaction } from '../../../utils/transaction';
+import logger from '../../../utils/logger';
 import serviceNotificationService from './service-notification.service';
+import { enqueueServiceAction } from './service-action-queue';
+import { getSuspensionSource, isLiftedByPayment } from './suspension.util';
+
+const OPEN_STATUSES = [InvoiceStatus.UNPAID, InvoiceStatus.OVERDUE];
+
+/** What an invoice line says about the service period it renews. */
+interface RenewalLine {
+    serviceId: string;
+    dueDate?: Date;
+    meta: Record<string, any>;
+}
+
+function renewalLines(invoice: any): RenewalLine[] {
+    return (invoice.items || [])
+        .filter((item: any) => item.meta?.serviceId)
+        .map((item: any) => {
+            const dueDate = item.meta.renewalDueDate ? new Date(item.meta.renewalDueDate) : undefined;
+            return {
+                serviceId: item.meta.serviceId.toString(),
+                dueDate: dueDate && !Number.isNaN(dueDate.getTime()) ? dueDate : undefined,
+                meta: item.meta,
+            };
+        });
+}
+
+/** Last moment before a due date counts as "past the grace period". */
+export async function getSuspendCutoff(now: Date = new Date()): Promise<Date> {
+    const { daysBeforeSuspend } = await getBillingSettings();
+    const cutoff = new Date(now);
+    cutoff.setDate(cutoff.getDate() - (daysBeforeSuspend ?? 5));
+    return cutoff;
+}
 
 export class ServiceLifecycleService {
-    /**
-     * Triggered automatically upon invoice becoming PAID.
-     * Evaluates linked suspended services and queues an UNSUSPEND.
-     * @param invoiceId 
-     */
-    async onInvoicePaidUnsuspend(invoiceId: string | mongoose.Types.ObjectId) {
-        // 1. Fetch deeply populated invoice
+    /** Switch services back on that were suspended for non-payment, unless they still owe something else. */
+    async onInvoicePaidUnsuspend(invoiceId: string | mongoose.Types.ObjectId): Promise<void> {
         const invoice = await Invoice.findById(invoiceId).lean().exec();
-        if (!invoice) return;
+        if (!invoice || invoice.status !== InvoiceStatus.PAID) return;
 
-        console.log(`[ServiceLifecycle] Evaluating Paid Invoice: ${invoice.invoiceNumber}`);
+        const serviceIds = renewalLines(invoice).map((line) => line.serviceId);
+        const services = await Service.find({
+            status: { $in: [ServiceStatus.SUSPENDED, ServiceStatus.ACTIVE] },
+            $or: [{ _id: { $in: serviceIds } }, { invoiceId: invoice._id }],
+        });
+        const cutoff = await getSuspendCutoff();
 
-        // 2. Identify precisely linked Services mapped in Items
-        const mappedServiceIds: mongoose.Types.ObjectId[] = [];
-        for (const item of invoice.items) {
-            if (item.meta && item.meta.serviceId) {
-                mappedServiceIds.push(item.meta.serviceId);
+        for (const service of services) {
+            if (service.status === ServiceStatus.ACTIVE) {
+                // A suspend may be running on the server right now; the worker checks the invoice before it starts.
+                continue;
             }
-        }
-
-        if (mappedServiceIds.length === 0) return;
-
-        // 3. Evaluate any that are explicitly SUSPENDED that we can restore natively
-        const suspendedServices = await Service.find({
-            _id: { $in: mappedServiceIds },
-            status: ServiceStatus.SUSPENDED
-        }).exec();
-
-        for (const svc of suspendedServices) {
-            // Restore native configurations bypassing deep validations
-            svc.status = ServiceStatus.ACTIVE;
-            // Optionally clear logic flag utilizing unset
-            svc.meta = svc.meta || {};
-            const previousReason = svc.meta.suspendReason;
-            svc.meta.suspendReason = undefined;
-            svc.meta.unsuspendedAt = new Date();
-
-            await svc.save();
-
-            // Native explicit Audit Log mapping
-            try {
-                await ServiceAuditLog.create({
-                    clientId: svc.clientId,
-                    serviceId: svc._id,
-                    action: 'UNSUSPEND',
-                    beforeSnapshot: { status: ServiceStatus.SUSPENDED, reason: previousReason },
-                    afterSnapshot: { status: ServiceStatus.ACTIVE, unsuspendedAt: svc.meta.unsuspendedAt }
-                });
-            } catch (err) {
-                console.error('Failed to log UNSUSPEND audit log:', err);
-            }
-
-            const { auditLogSafe } = await import('../../activity-log/activity-log.service');
-            auditLogSafe({
-                message: `Service ${svc._id} unsuspended after invoice paid`,
-                type: 'service_unsuspended',
-                category: 'service',
-                actorType: 'system',
-                source: 'system',
-                clientId: (svc.clientId as any)?.toString(),
-                serviceId: svc._id.toString(),
-                invoiceId: invoice._id.toString(),
+            if (!isLiftedByPayment(getSuspensionSource(service))) continue;
+            const stillOverdue = await Invoice.exists({
+                'items.meta.serviceId': { $in: [service._id, service._id.toString()] },
+                status: { $in: OPEN_STATUSES },
+                dueDate: { $lte: cutoff },
             });
+            if (stillOverdue) continue;
 
-            // Queue a Service Action Job for downstream Provider Execution (Unsuspend)
-            const jobData = {
-                serviceId: svc._id,
+            await enqueueServiceAction({
+                serviceId: service._id as mongoose.Types.ObjectId,
                 invoiceId: invoice._id,
                 action: ServiceActionType.UNSUSPEND,
-                status: ProvisioningJobStatus.QUEUED,
-            };
-
-            // Use upsert or ignore duplicate key for unique service-action-invoice tuple
-            try {
-                await ServiceActionJob.create(jobData);
-            } catch (err: any) {
-                if (err.code !== 11000) {
-                    console.error('Failed to create UNSUSPEND service action job: ', err);
-                }
-            }
+                reason: `Invoice ${invoice.invoiceNumber} paid`,
+            });
         }
     }
 
-    async convertTrialServicesForPaidInvoice(invoiceId: string | mongoose.Types.ObjectId) {
+    /** A trial that gets paid becomes a normal service; its first period starts at the payment. */
+    async convertTrialServicesForPaidInvoice(invoiceId: string | mongoose.Types.ObjectId): Promise<{ converted: number }> {
         const invoice = await Invoice.findById(invoiceId).lean().exec();
-        if (!invoice) return { converted: 0, unsuspendJobsQueued: 0 };
-        if (invoice.status !== InvoiceStatus.PAID || (invoice.balanceDue ?? 0) > 0) {
-            return { converted: 0, unsuspendJobsQueued: 0 };
-        }
+        if (!invoice || invoice.status !== InvoiceStatus.PAID) return { converted: 0 };
 
-        const ownershipConditions: Record<string, unknown>[] = [{ invoiceId: invoice._id }];
-        if (invoice.orderId) {
-            ownershipConditions.push({ orderId: invoice.orderId });
-        }
-
-        const query: any = {
+        const services = await Service.find({
             type: ServiceType.HOSTING,
             'meta.trialProvisioned': true,
             'meta.provisionedWithoutPayment': true,
-            $or: ownershipConditions,
-        };
+            $or: [{ invoiceId: invoice._id }, ...(invoice.orderId ? [{ orderId: invoice.orderId }] : [])],
+        } as any);
+        const paidAt = invoice.paidAt ?? new Date();
 
-        const services = await Service.find(query).exec();
-        let converted = 0;
-        let unsuspendJobsQueued = 0;
-        const paidAt = new Date();
-
-        for (const svc of services) {
-            svc.meta = svc.meta || {};
-            svc.meta.trialConvertedAt = paidAt;
-            svc.meta.trialConvertedInvoiceId = invoice._id.toString();
-            svc.meta.trialProvisioned = false;
-            svc.meta.provisionedWithoutPayment = false;
-            svc.meta.trialSuspendedAt = undefined;
-            svc.meta.suspendReason = undefined;
-            svc.meta.lastPaidInvoiceId = invoice._id.toString();
-            svc.meta.lastPaidAt = paidAt;
-            svc.meta.trialOriginalNextDueDate = svc.nextDueDate;
-            svc.nextDueDate = this.addBillingCycle(paidAt, svc.billingCycle as BillingCycle);
-            svc.graceUntil = undefined;
-            if (svc.status === ServiceStatus.SUSPENDED) {
-                svc.status = ServiceStatus.ACTIVE;
-                try {
-                    await ServiceActionJob.create({
-                        serviceId: svc._id,
-                        invoiceId: invoice._id,
-                        action: ServiceActionType.UNSUSPEND,
-                        status: ProvisioningJobStatus.QUEUED,
-                    });
-                    unsuspendJobsQueued++;
-                } catch (err: any) {
-                    if (err.code !== 11000) throw err;
+        for (const service of services) {
+            await Service.updateOne(
+                { _id: service._id },
+                {
+                    $set: {
+                        nextDueDate: addBillingCycleToDate(paidAt, service.billingCycle as BillingCycle),
+                        'meta.trialConvertedAt': paidAt,
+                        'meta.trialConvertedInvoiceId': invoice._id.toString(),
+                        'meta.trialProvisioned': false,
+                        'meta.provisionedWithoutPayment': false,
+                        'meta.lastPaidInvoiceId': invoice._id.toString(),
+                        'meta.lastPaidAt': paidAt,
+                        'meta.trialOriginalNextDueDate': service.nextDueDate,
+                    },
+                    $unset: { graceUntil: 1 },
                 }
-            }
-            await svc.save();
-            converted++;
+            );
             auditLogSafe({
-                message: `Trial service ${svc._id} converted after invoice ${invoice.invoiceNumber} was paid`,
+                message: `Trial service ${service._id} converted after invoice ${invoice.invoiceNumber} was paid`,
                 type: 'service_activated',
                 category: 'service',
                 actorType: 'system',
                 source: 'system',
-                clientId: (svc.clientId as any)?.toString(),
-                serviceId: svc._id.toString(),
+                clientId: service.clientId?.toString(),
+                serviceId: service._id.toString(),
                 invoiceId: invoice._id.toString(),
             });
         }
-
-        return { converted, unsuspendJobsQueued };
+        return { converted: services.length };
     }
 
-    /**
-     * Optional Cron Loop Fallback: Find PAID invoices holding services still internally tracked as SUSPENDED.
-     * Perfect for race-condition recoveries.
-     */
-    async processOrphanedSuspensions() {
-        const paidRecentInvoices = await Invoice.find({
-            status: 'PAID',
-            updatedAt: { $gte: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000) } // past 3 days search
-        }).lean().exec();
-
-        let restoredCount = 0;
-        for (const invoice of paidRecentInvoices) {
-            await this.onInvoicePaidUnsuspend(invoice._id as mongoose.Types.ObjectId);
-            restoredCount++; // Broad increment just tracking execution logic passes
-        }
-
-        console.log(`[ServiceLifecycle] Fallback Sweep completed processing over ${restoredCount} isolated active invoices.`);
-    }
-
-    /**
-     * Compute next billing date efficiently ensuring native alignment.
-     */
-    addBillingCycle(date: Date, cycle: BillingCycle): Date {
-        return addBillingCycleToDate(date, cycle);
-    }
-
-    /**
-     * Advances Native Service Data after a successful renewal Invoice is paid completely.
-     */
-    async applyRenewalPayment(invoiceId: string | mongoose.Types.ObjectId) {
+    /** The first period runs from the payment, not from the day the order was placed. */
+    async startFirstPeriod(invoiceId: string | mongoose.Types.ObjectId): Promise<void> {
         const invoice = await Invoice.findById(invoiceId).lean().exec();
-        if (!invoice) return;
-        if (invoice.status !== InvoiceStatus.PAID || (invoice.balanceDue ?? 0) > 0) return;
+        if (!invoice?.orderId || invoice.status !== InvoiceStatus.PAID) return;
+        const paidAt = invoice.paidAt ?? new Date();
 
-        // Locate renewal service mappings natively.
-        const mappedServiceIds: mongoose.Types.ObjectId[] = [];
-        const itemMetaByServiceId = new Map<string, Record<string, any>>();
-        for (const item of invoice.items) {
-            if (item.meta && item.meta.serviceId) {
-                mappedServiceIds.push(item.meta.serviceId);
-                itemMetaByServiceId.set(item.meta.serviceId.toString(), item.meta);
-            }
+        const services = await Service.find({
+            orderId: invoice.orderId,
+            status: { $in: [ServiceStatus.PENDING, ServiceStatus.PROVISIONING, ServiceStatus.FAILED] },
+            'meta.firstPaidAt': { $exists: false },
+        });
+        for (const service of services) {
+            await Service.updateOne(
+                { _id: service._id, 'meta.firstPaidAt': { $exists: false } },
+                {
+                    $set: {
+                        nextDueDate: addBillingCycleToDate(paidAt, service.billingCycle as BillingCycle),
+                        'meta.firstPaidAt': paidAt,
+                    },
+                }
+            );
         }
+    }
 
-        if (mappedServiceIds.length === 0) return;
+    /** Move the due date forward for every service on a paid renewal invoice. Safe to repeat. */
+    async applyRenewalPayment(invoiceId: string | mongoose.Types.ObjectId): Promise<void> {
+        const invoice = await Invoice.findById(invoiceId).lean().exec();
+        if (!invoice || invoice.status !== InvoiceStatus.PAID || (invoice.balanceDue ?? 0) > 0) return;
 
-        const servicesToRenew = await Service.find({ _id: { $in: mappedServiceIds } }).exec();
-
-        for (const svc of servicesToRenew) {
-            if ([ServiceStatus.TERMINATED, ServiceStatus.CANCELLED].includes(svc.status as ServiceStatus)) {
-                await this.markRenewalSkipped(svc, invoice, `Service is ${svc.status}`);
+        for (const line of renewalLines(invoice)) {
+            const service = await Service.findById(line.serviceId);
+            if (!service) continue;
+            const ended = service.status === ServiceStatus.CANCELLED
+                || (service.status === ServiceStatus.TERMINATED && service.type !== ServiceType.DOMAIN);
+            if (ended) {
+                await this.reportUnusableRenewal(service, invoice);
                 continue;
             }
 
-            const itemMeta = itemMetaByServiceId.get(svc._id.toString()) || {};
-            const metaDueDate = itemMeta.renewalDueDate ? new Date(itemMeta.renewalDueDate) : null;
-            const currentDueDate = metaDueDate && !Number.isNaN(metaDueDate.getTime())
-                ? metaDueDate
-                : svc.nextDueDate;
-            // Check renewal_ledger for idempotency based on dueDate
-            const ledger = await RenewalLedger.findOne({ serviceId: svc._id, dueDate: currentDueDate }).exec();
+            const renewed = await withTransaction(async (session) => {
+                const fresh = (await Service.findById(service._id).session(session))!;
+                const dueDate = line.dueDate ?? fresh.nextDueDate;
+                const entry = await RenewalLedger.findOne(
+                    line.dueDate
+                        ? { serviceId: fresh._id, dueDate }
+                        : { serviceId: fresh._id, $or: [{ dueDate }, { paidInvoiceId: invoice._id }] }
+                ).session(session);
+                const nextDueDate = addBillingCycleToDate(entry?.dueDate ?? dueDate, fresh.billingCycle as BillingCycle);
+                if (entry?.paidInvoiceId) {
+                    return { first: false, mine: entry.paidInvoiceId.equals(invoice._id as any), from: entry.dueDate, until: nextDueDate };
+                }
 
-            if (ledger && ledger.paidInvoiceId) {
-                // Already paid and advanced for this cycle
-                continue;
+                const paid = { paidAt: new Date(), paidInvoiceId: invoice._id };
+                if (entry) {
+                    entry.set({ ...paid, waivedAt: undefined });
+                    await entry.save({ session });
+                } else {
+                    await RenewalLedger.create([{ serviceId: fresh._id, dueDate, invoiceId: invoice._id, ...paid }], { session });
+                }
+                if (nextDueDate > fresh.nextDueDate) fresh.nextDueDate = nextDueDate;
+                fresh.graceUntil = undefined;
+                fresh.meta = { ...(fresh.meta || {}), lastPaidInvoiceId: invoice._id.toString(), lastPaidAt: new Date() };
+                if (fresh.type === ServiceType.DOMAIN && [ServiceStatus.SUSPENDED, ServiceStatus.TERMINATED].includes(fresh.status)) {
+                    fresh.status = ServiceStatus.ACTIVE; // the registrar decides whether the domain still exists
+                    fresh.suspendedAt = undefined;
+                    fresh.terminatedAt = undefined;
+                }
+                await fresh.save({ session });
+                return { first: true, mine: true, from: dueDate, until: nextDueDate };
+            });
+
+            // Repeated on a retry too: the registrar job has its own idempotency key.
+            if (renewed.mine && service.type === ServiceType.DOMAIN) {
+                const current = await Service.findById(service._id);
+                await this.processPaidDomainRenewal(current, invoice, line.meta, renewed.from, renewed.until);
             }
-
-            const nextTargetDate = this.addBillingCycle(currentDueDate, svc.billingCycle as BillingCycle);
-            svc.nextDueDate = nextTargetDate;
-
-            svc.graceUntil = undefined;
-            svc.meta = svc.meta || {};
-            svc.meta.lastPaidInvoiceId = invoice._id.toString();
-            svc.meta.lastPaidAt = new Date();
-
-            await svc.save();
+            if (!renewed.first) continue;
 
             auditLogSafe({
-                message: `Service ${svc._id} renewed`,
+                message: `Service ${service.serviceNumber || service._id} renewed until ${renewed.until.toISOString().slice(0, 10)}`,
                 type: 'service_renewed',
                 category: 'service',
                 actorType: 'system',
                 source: 'system',
-                clientId: (svc.clientId as any)?.toString(),
-                serviceId: svc._id.toString(),
+                clientId: service.clientId?.toString(),
+                serviceId: service._id.toString(),
                 invoiceId: invoice._id.toString(),
             });
-
             serviceNotificationService.sendTemplateForService({
-                serviceId: svc._id.toString(),
+                serviceId: service._id.toString(),
                 templateKey: 'service.renewed',
                 source: 'system',
-                previousDueDate: currentDueDate,
-                nextDueDate: nextTargetDate,
+                previousDueDate: renewed.from,
+                nextDueDate: renewed.until,
                 invoiceNumber: invoice.invoiceNumber,
-            }).catch(() => {});
-
-            // Mark ledger as paid
-            if (ledger) {
-                ledger.paidAt = new Date();
-                ledger.paidInvoiceId = invoice._id as any;
-                await ledger.save();
-            } else {
-                // Create backfilled ledger if it was missing to track it natively
-                await RenewalLedger.create({
-                    serviceId: svc._id,
-                    dueDate: currentDueDate,
-                    invoiceId: invoice._id,
-                    paidAt: new Date(),
-                    paidInvoiceId: invoice._id
-                });
-            }
-
-            if (svc.type === ServiceType.DOMAIN) {
-                await this.processPaidDomainRenewal(svc, invoice, itemMeta, currentDueDate, nextTargetDate);
-            }
+            }).catch((error: any) => logger.warn(`[Renewal] Email failed for ${service._id}: ${error?.message || error}`));
         }
     }
 
-    private async markRenewalSkipped(svc: any, invoice: any, reason: string): Promise<void> {
-        svc.meta = svc.meta || {};
-        svc.meta.renewalSkippedReason = reason;
-        svc.meta.renewalSkippedInvoiceId = invoice._id.toString();
-        svc.meta.renewalSkippedAt = new Date();
-        await svc.save();
+    /** A payment was taken back: the renewed period is unpaid again. */
+    async revertRenewalPayment(invoiceId: string | mongoose.Types.ObjectId): Promise<void> {
+        const invoice = await Invoice.findById(invoiceId).select('status').lean();
+        if (!invoice || invoice.status === InvoiceStatus.PAID) return; // paid again in the meantime
+        for (const { _id } of await RenewalLedger.find({ paidInvoiceId: invoiceId }).select('_id').lean()) {
+            await withTransaction(async (session) => {
+                const entry = await RenewalLedger.findOne({ _id, paidInvoiceId: invoiceId }).session(session);
+                if (!entry) return;
+                const service = await Service.findById(entry.serviceId).session(session);
+                if (service && service.type !== ServiceType.DOMAIN) { // a registered year cannot be given back
+                    const renewedUntil = addBillingCycleToDate(entry.dueDate, service.billingCycle as BillingCycle);
+                    if (service.nextDueDate.getTime() === renewedUntil.getTime()) {
+                        service.nextDueDate = entry.dueDate;
+                        await service.save({ session });
+                    }
+                }
+                entry.set({ paidAt: undefined, paidInvoiceId: undefined });
+                await entry.save({ session });
+            });
+        }
+    }
 
-        auditLogSafe({
-            message: `Renewal skipped for service ${svc._id}: ${reason}`,
-            type: 'service_renewed',
+    /**
+     * A renewal invoice was cancelled: that period is not billed, and billing goes on with the next one.
+     * Domains keep their date, because an unpaid domain really does expire at the registrar.
+     */
+    async waiveCancelledRenewal(invoiceId: string | mongoose.Types.ObjectId, now: Date = new Date()): Promise<void> {
+        const invoice = await Invoice.findById(invoiceId).select('status').lean();
+        if (invoice && invoice.status !== InvoiceStatus.CANCELLED) return; // reopened in the meantime
+        const entries = await RenewalLedger.find({ invoiceId, paidInvoiceId: null, waivedAt: null }).select('_id').lean();
+        for (const { _id } of entries) {
+            await withTransaction(async (session) => {
+                const entry = await RenewalLedger.findOne({ _id, paidInvoiceId: null, waivedAt: null }).session(session);
+                if (!entry) return;
+                entry.waivedAt = now;
+                await entry.save({ session });
+
+                const service = await Service.findById(entry.serviceId).session(session);
+                if (!service || service.type === ServiceType.DOMAIN) return;
+                if ([ServiceStatus.TERMINATED, ServiceStatus.CANCELLED].includes(service.status)) return;
+                if (service.nextDueDate.getTime() !== entry.dueDate.getTime()) return;
+                // Go past today at once: an old cancelled invoice must not produce a row of back-dated ones.
+                let steps = 1;
+                let next = addBillingCycles(entry.dueDate, service.billingCycle as BillingCycle, steps);
+                while (next <= now && steps < 120) {
+                    steps += 1;
+                    next = addBillingCycles(entry.dueDate, service.billingCycle as BillingCycle, steps);
+                }
+                service.nextDueDate = next;
+                await service.save({ session });
+            });
+        }
+    }
+
+    /** Staff opened a cancelled renewal invoice again: bill that period after all. */
+    async restoreWaivedRenewal(invoiceId: string | mongoose.Types.ObjectId): Promise<void> {
+        const invoice = await Invoice.findById(invoiceId).select('status').lean();
+        if (!invoice || invoice.status === InvoiceStatus.CANCELLED) return;
+        const entries = await RenewalLedger.find({ invoiceId, waivedAt: { $type: 'date' } }).select('_id').lean();
+        for (const { _id } of entries) {
+            await withTransaction(async (session) => {
+                const entry = await RenewalLedger.findOne({ _id, waivedAt: { $type: 'date' } }).session(session);
+                if (!entry) return;
+                entry.set({ waivedAt: undefined });
+                await entry.save({ session });
+                const billedLater = await RenewalLedger.exists({ serviceId: entry.serviceId, dueDate: { $gt: entry.dueDate } }).session(session);
+                const service = await Service.findById(entry.serviceId).session(session);
+                if (!service || service.type === ServiceType.DOMAIN || billedLater) return;
+                service.nextDueDate = entry.dueDate;
+                await service.save({ session });
+            });
+        }
+    }
+
+    private async reportUnusableRenewal(service: any, invoice: any): Promise<void> {
+        if (service.meta?.renewalSkippedInvoiceId === invoice._id.toString()) return;
+        const reason = `Service is ${service.status}`;
+        await Service.updateOne(
+            { _id: service._id },
+            {
+                $set: {
+                    'meta.renewalSkippedReason': reason,
+                    'meta.renewalSkippedInvoiceId': invoice._id.toString(),
+                    'meta.renewalSkippedAt': new Date(),
+                },
+            }
+        );
+        const message = `Invoice ${invoice.invoiceNumber} was paid, but service ${service.serviceNumber || service._id} is ${service.status.toLowerCase()} and was not renewed. Restore the service or give the money back.`;
+        adminAlertService.notify({
+            permission: 'notifications:service_alerts',
             category: 'service',
-            actorType: 'system',
+            severity: 'high',
             source: 'system',
-            clientId: (svc.clientId as any)?.toString(),
-            serviceId: svc._id.toString(),
+            title: 'Paid invoice for an ended service',
+            message,
+            linkPath: `/admin/billing/invoices/${invoice._id}`,
+            linkLabel: 'View invoice',
+            clientId: service.clientId?.toString(),
+            serviceId: service._id.toString(),
             invoiceId: invoice._id.toString(),
-            meta: { reason },
-        });
+            email: { subject: '[Action needed] Paid invoice for an ended service', html: `<p>${message}</p>`, text: message },
+        }).catch((error: any) => logger.warn(`[Renewal] Alert failed: ${error?.message || error}`));
     }
 
     private yearsFromBillingCycle(cycle: BillingCycle): number {

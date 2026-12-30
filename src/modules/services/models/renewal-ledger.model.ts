@@ -6,6 +6,8 @@ export interface IRenewalLedger extends Document {
     invoiceId: mongoose.Types.ObjectId;
     paidAt?: Date;
     paidInvoiceId?: mongoose.Types.ObjectId;
+    /** Staff cancelled the invoice: this period is not billed, the next one is. */
+    waivedAt?: Date;
     createdAt: Date;
     updatedAt: Date;
 }
@@ -16,7 +18,8 @@ const renewalLedgerSchema = new Schema<IRenewalLedger>(
         dueDate: { type: Date, required: true },
         invoiceId: { type: Schema.Types.ObjectId, ref: 'Invoice', required: true },
         paidAt: { type: Date },
-        paidInvoiceId: { type: Schema.Types.ObjectId, ref: 'Invoice' }
+        paidInvoiceId: { type: Schema.Types.ObjectId, ref: 'Invoice' },
+        waivedAt: { type: Date },
     },
     {
         timestamps: true,
@@ -24,6 +27,7 @@ const renewalLedgerSchema = new Schema<IRenewalLedger>(
 );
 
 // Idempotency: Ensure exactly one ledger entry per service cycle due date
+renewalLedgerSchema.index({ invoiceId: 1 });
 renewalLedgerSchema.index({ serviceId: 1, dueDate: 1 }, { unique: true });
 
 export default mongoose.model<IRenewalLedger>('RenewalLedger', renewalLedgerSchema);

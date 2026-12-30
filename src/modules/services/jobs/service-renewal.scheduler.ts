@@ -1,328 +1,127 @@
-import mongoose from 'mongoose';
 import Service from '../service.model';
 import Invoice from '../../invoice/invoice.model';
-import ServiceActionJob from '../models/service-action-job.model';
+import { InvoiceStatus } from '../../invoice/invoice.interface';
 import RenewalLedger from '../models/renewal-ledger.model';
-import ServiceAuditLog from '../models/service-audit-log.model';
-import HostingServiceDetails from '../models/hosting-details.model';
-import DomainServiceDetails from '../models/domain-details.model';
-import { BillingCycle, ServiceStatus, ServiceActionType, ProvisioningJobStatus } from '../types/enums';
-import { InvoiceStatus, InvoiceItemType } from '../../invoice/invoice.interface';
-import { getNextSequence, formatSequenceId } from '../../../models/counter.model';
+import { BillingCycle, ServiceActionType, ServiceStatus, ServiceType, SuspensionSource } from '../types/enums';
 import { DEFAULT_CURRENCY } from '../../../config/currency.config';
 import { getBillingSettings } from '../../billing-settings/billing-settings.service';
-import { sendInvoiceCreatedEmail } from '../../invoice/invoice-email.service';
+import { renewalInvoiceService } from '../core/renewal-invoice.service';
+import serviceLifecycleService, { getSuspendCutoff } from '../core/service-lifecycle.service';
+import { enqueueServiceAction } from '../core/service-action-queue';
 import logger from '../../../utils/logger';
-import { addBillingCycleToDate } from '../utils/billing-cycle.util';
 
-function normalizeDateKey(date: Date): string {
-    const d = new Date(date);
-    d.setHours(0, 0, 0, 0);
-    return d.toISOString();
-}
-
-function buildRenewalGroupKey(svc: any): string {
-    const clientId = svc.clientId?._id ? svc.clientId._id.toString() : svc.clientId.toString();
-    const currency = svc.currency || DEFAULT_CURRENCY;
-    return `${clientId}:${currency}:${normalizeDateKey(svc.nextDueDate)}`;
+/** One invoice combines services of the same customer, currency and due day. */
+function groupKey(service: any): string {
+    const day = new Date(service.nextDueDate);
+    day.setHours(0, 0, 0, 0);
+    return `${service.clientId}:${service.currency || DEFAULT_CURRENCY}:${day.toISOString()}`;
 }
 
 export class ServiceRenewalScheduler {
-    /**
-     * Finds active services due for renewal and creates invoices idempotently.
-     */
+    /** Create renewal invoices for active services that are due within the lead time. */
     async processRenewals() {
-        const settings = await getBillingSettings();
-        const leadDays = settings.renewalLeadDays ?? 7;
-        const leadDaysOffset = new Date();
-        leadDaysOffset.setDate(leadDaysOffset.getDate() + leadDays);
+        const { renewalLeadDays } = await getBillingSettings();
+        const until = new Date();
+        until.setDate(until.getDate() + (renewalLeadDays ?? 7));
 
-        const servicesDue = await Service.find({
+        const due = await Service.find({
             status: ServiceStatus.ACTIVE,
             autoRenew: true,
             billingCycle: { $ne: BillingCycle.ONE_TIME },
-            nextDueDate: { $lte: leadDaysOffset },
-        }).populate('clientId').lean().exec();
+            nextDueDate: { $lte: until },
+        }).lean();
 
-        // 2) Idempotency Layer using RenewalLedger natively: filter out safely
-        const nonInvoicedServices = [];
-        for (const svc of servicesDue) {
-            const existingLedger = await RenewalLedger.findOne({
-                serviceId: svc._id,
-                dueDate: svc.nextDueDate
-            }).exec();
-
-            if (!existingLedger) {
-                nonInvoicedServices.push(svc);
+        const groups = new Map<string, any[]>();
+        let skippedAlreadyInvoiced = 0;
+        for (const service of due) {
+            if (await this.isAlreadyInvoiced(service)) {
+                skippedAlreadyInvoiced += 1;
+                continue;
             }
+            const key = groupKey(service);
+            groups.set(key, [...(groups.get(key) ?? []), service]);
         }
-
-        if (nonInvoicedServices.length === 0) return { servicesFound: 0, invoicesCreated: 0, itemsCreated: 0, skippedAlreadyInvoiced: servicesDue.length };
 
         let invoicesCreated = 0;
         let itemsCreated = 0;
-
-        // Group by client + currency + due date so one invoice only combines services sharing the same billing deadline.
-        const clientServiceMap = new Map<string, typeof nonInvoicedServices>();
-        for (const svc of nonInvoicedServices) {
-            const groupKey = buildRenewalGroupKey(svc);
-            if (!clientServiceMap.has(groupKey)) clientServiceMap.set(groupKey, []);
-            clientServiceMap.get(groupKey)!.push(svc);
-        }
-
-        for (const services of clientServiceMap.values()) {
-            const client = services[0].clientId as any; // Populated doc
-            const clientId = client?._id ? client._id.toString() : services[0].clientId.toString();
-            const hostingServiceIds = services
-                .filter((svc) => svc.type === 'HOSTING')
-                .map((svc) => svc._id);
-            const hostingDetails = hostingServiceIds.length > 0
-                ? await HostingServiceDetails.find({ serviceId: { $in: hostingServiceIds } })
-                    .select('serviceId primaryDomain')
-                    .lean()
-                : [];
-            const primaryDomainByServiceId = new Map(
-                hostingDetails.map((detail: any) => [detail.serviceId?.toString(), detail.primaryDomain])
-            );
-            const domainServiceIds = services
-                .filter((svc) => svc.type === 'DOMAIN')
-                .map((svc) => svc._id);
-            const domainDetails = domainServiceIds.length > 0
-                ? await DomainServiceDetails.find({ serviceId: { $in: domainServiceIds } })
-                    .select('serviceId domainName')
-                    .lean()
-                : [];
-            const domainNameByServiceId = new Map(
-                domainDetails.map((detail: any) => [detail.serviceId?.toString(), detail.domainName])
-            );
-
-            const invoiceItems = services.map(svc => {
-                const itemType = InvoiceItemType[svc.type as keyof typeof InvoiceItemType] ?? InvoiceItemType.HOSTING;
-                const primaryDomain = svc.type === 'HOSTING'
-                    ? (primaryDomainByServiceId.get(svc._id.toString()) || '').trim()
-                    : '';
-                const domainName = svc.type === 'DOMAIN'
-                    ? (domainNameByServiceId.get(svc._id.toString()) || '').trim()
-                    : '';
-                const renewalDueDate = new Date(svc.nextDueDate);
-                const renewalPeriodEnd = addBillingCycleToDate(renewalDueDate, svc.billingCycle as BillingCycle);
-                itemsCreated++;
-                return {
-                    type: itemType,
-                    description: `${svc.type} Renewal - ${domainName || (svc as any).productName || svc._id} (${svc.billingCycle})${primaryDomain ? ` (${primaryDomain})` : ''}`,
-                    amount: svc.priceSnapshot.recurring,
-                    period: {
-                        startDate: renewalDueDate,
-                        endDate: renewalPeriodEnd,
-                    },
-                    meta: {
-                        serviceId: svc._id,
-                        orderItemId: svc.orderItemId,
-                        source: 'service_renewal',
-                        serviceType: svc.type,
-                        domainName: domainName || undefined,
-                        billingCycle: svc.billingCycle,
-                        renewalDueDate,
-                        renewalPeriodStart: renewalDueDate,
-                        renewalPeriodEnd,
-                    }
-                };
-            });
-
-            const subTotal = invoiceItems.reduce((acc, item) => acc + item.amount, 0);
-
-            const invSeq = await getNextSequence('invoice');
-            const invoiceNumber = formatSequenceId('INV', invSeq);
-            const dueDate = services[0].nextDueDate; // Best effort alignment
-
-            const invoice = new Invoice({
-                clientId,
-                invoiceNumber,
-                status: InvoiceStatus.UNPAID,
-                dueDate,
-                billedTo: {
-                    customerName: `${client.firstName} ${client.lastName}` || `Client ${clientId}`,
-                    address: client.address?.street || 'N/A',
-                    country: client.address?.country || 'N/A'
-                },
-                items: invoiceItems,
-                currency: services[0].currency || DEFAULT_CURRENCY,
-                subTotal,
-                total: subTotal,
-                balanceDue: subTotal
-            });
-
-            await invoice.save();
-            invoicesCreated++;
-            const { auditLogSafe } = await import('../../activity-log/activity-log.service');
-            auditLogSafe({
-                message: `Auto-generated renewal invoice ${invoice.invoiceNumber} for client ${clientId}`,
-                type: 'invoice_auto_generated',
-                category: 'invoice',
-                actorType: 'system',
-                source: 'cron',
-                clientId,
-                invoiceId: invoice._id.toString(),
-                meta: { serviceCount: services.length },
-            });
-
-            // Idempotent sync tracker mapping
-            const ledgerEntries = services.map(s => ({
-                serviceId: s._id,
-                dueDate: s.nextDueDate,
-                invoiceId: invoice._id
-            }));
-
+        let failed = 0;
+        for (const services of groups.values()) {
             try {
-                await RenewalLedger.insertMany(ledgerEntries, { ordered: false });
-            } catch (err: any) {
-                if (err.code !== 11000) console.error('Failed to write renewal ledgers:', err);
-            }
-
-            // Send renewal invoice email to client
-            try {
-                await sendInvoiceCreatedEmail(invoice, {
-                    source: 'cron',
-                    emailType: 'renewal_invoice_created',
-                    bodyPreview: `Renewal invoice ${invoice.invoiceNumber}`,
-                });
-            } catch (emailErr: any) {
-                logger.warn('[Renewal] Invoice created email failed:', emailErr?.message || emailErr);
+                const invoice = await renewalInvoiceService.createForServices(services, { source: 'cron', includeBillableItems: true });
+                if (!invoice) continue;
+                invoicesCreated += 1;
+                itemsCreated += services.length;
+            } catch (error: any) {
+                // One broken service must not stop billing for everyone else.
+                failed += 1;
+                logger.error(`[Renewal] Invoice for services ${services.map((s) => s.serviceNumber || s._id).join(', ')} failed: ${error?.message || error}`);
             }
         }
+        logger.info(`[Renewal] Due: ${due.length}, invoices: ${invoicesCreated}, failed: ${failed}`);
+        return { servicesFound: due.length, invoicesCreated, itemsCreated, skippedAlreadyInvoiced, failed };
+    }
 
-        console.log(`[Scheduler] Renewals Processed. Services Found: ${servicesDue.length} | Invoices: ${invoicesCreated} | Items: ${itemsCreated}`);
-        return { servicesFound: servicesDue.length, invoicesCreated, itemsCreated, skippedAlreadyInvoiced: servicesDue.length - nonInvoicedServices.length };
+    /** Also repairs periods that older versions left behind: paid but not moved on, or stuck on a cancelled invoice. */
+    private async isAlreadyInvoiced(service: any): Promise<boolean> {
+        const entry = await RenewalLedger.findOne({ serviceId: service._id, dueDate: service.nextDueDate }).lean();
+        if (!entry) return false;
+        if (entry.paidInvoiceId || entry.waivedAt) return true;
+
+        const invoice = await Invoice.findById(entry.invoiceId).select('status').lean();
+        if (invoice?.status === InvoiceStatus.PAID) await serviceLifecycleService.applyRenewalPayment(entry.invoiceId);
+        else if (!invoice || invoice.status === InvoiceStatus.CANCELLED) {
+            await serviceLifecycleService.waiveCancelledRenewal(entry.invoiceId);
+        }
+        return true; // a moved due date is picked up by the next run
     }
 
     /**
-     * Grace period evaluations suspending Unpaid overdue Active services explicitly linked securely.
+     * Ask for suspension of services that are unpaid past the grace period, whose paid time ran
+     * out without renewal, or that staff scheduled. Domains are never suspended: they simply expire.
      */
-    async processOverdueEnforcements() {
-        const settings = await getBillingSettings();
-        const graceDays = settings.daysBeforeSuspend ?? 5;
-        const graceDaysLimit = new Date();
-        graceDaysLimit.setDate(graceDaysLimit.getDate() - graceDays);
-
-        // 1. Find unpaid invoices older than the grace period (admin-configurable)
-        const overdueInvoices = await Invoice.find({
-            status: { $in: [InvoiceStatus.UNPAID, InvoiceStatus.OVERDUE] },
-            dueDate: { $lte: graceDaysLimit }
-        }).lean().exec();
-
-        let suspendedCount = 0;
-
-        for (const invoice of overdueInvoices) {
-            // 2. Identify precisely linked Services mapped in Items
-            const serviceIdsToSuspend: mongoose.Types.ObjectId[] = [];
-
-            for (const item of invoice.items) {
-                // Utilizing the meta.serviceId reference we securely map during creation
-                if (item.meta && item.meta.serviceId) {
-                    serviceIdsToSuspend.push(item.meta.serviceId);
-                }
-            }
-
-            if (serviceIdsToSuspend.length > 0) {
-                // Determine which specific services will be securely suspended for audit
-                const servicesToSuspendNow = await Service.find({
-                    _id: { $in: serviceIdsToSuspend },
-                    status: ServiceStatus.ACTIVE
-                }).exec();
-
-                // 3. Update active Services gracefully logging why
-                const suspendedCountThisBatch = await Service.updateMany(
-                    {
-                        _id: { $in: serviceIdsToSuspend },
-                        status: ServiceStatus.ACTIVE
-                    },
-                    {
-                        $set: {
-                            status: ServiceStatus.SUSPENDED,
-                            suspendedAt: new Date(),
-                            'meta.suspendReason': `Overdue unpaid invoice: ${invoice.invoiceNumber}`
-                        }
-                    }
-                );
-                suspendedCount += suspendedCountThisBatch.modifiedCount;
-
-                // Create Native Audit Logs
-                const auditLogs = servicesToSuspendNow.map(svc => ({
-                    actorUserId: svc.clientId,
-                    clientId: svc.clientId,
-                    serviceId: svc._id,
-                    action: 'SUSPEND',
-                    beforeSnapshot: { status: ServiceStatus.ACTIVE },
-                    afterSnapshot: { status: ServiceStatus.SUSPENDED, suspendedAt: new Date(), reason: `Overdue unpaid invoice: ${invoice.invoiceNumber}` }
-                }));
-
-                try {
-                    await ServiceAuditLog.insertMany(auditLogs, { ordered: false });
-                } catch (e) {
-                    console.error('Failed creating ServiceAuditLogs', e);
-                }
-
-                // 4. Create ServiceActionJob for each suspended service
-                const jobsToCreate = serviceIdsToSuspend.map(serviceId => ({
-                    serviceId,
-                    invoiceId: invoice._id,
-                    action: ServiceActionType.SUSPEND,
-                    status: ProvisioningJobStatus.QUEUED,
-                }));
-
-                // Use unordered insert to ignore duplicates if they already exist
-                try {
-                    await ServiceActionJob.insertMany(jobsToCreate, { ordered: false });
-                } catch (e: any) {
-                    // Ignore duplicate key errors for unique index
-                    if (e.code !== 11000) {
-                        console.error('Error creating ServiceActionJobs for suspension', e);
-                    }
-                }
-            }
-        }
-
-        console.log(`[Scheduler] Overdue Enforcement Executed. Suspended ${suspendedCount} active services safely.`);
-
-        // 5. Explicit admin-configured auto-suspend dates
+    async processOverdueEnforcements(): Promise<number> {
         const now = new Date();
-        const explicitlyScheduled = await Service.find({
-            status: ServiceStatus.ACTIVE,
-            'meta.autoSuspendAt': { $exists: true, $ne: null, $lte: now.toISOString() }
-        }).exec();
+        const cutoff = await getSuspendCutoff(now);
+        let queued = 0;
+        const suspend = async (service: any, source: SuspensionSource, reason: string, invoiceId?: unknown) => {
+            if (await enqueueServiceAction({ serviceId: service._id, action: ServiceActionType.SUSPEND, source, reason, invoiceId })) queued += 1;
+        };
 
-        for (const svc of explicitlyScheduled) {
-            const beforeStatus = svc.status;
-            svc.status = ServiceStatus.SUSPENDED;
-            svc.suspendedAt = new Date();
-            svc.meta = svc.meta || {};
-            svc.meta.suspendReason = 'Scheduled admin automation date reached';
-            await svc.save();
-
-            await ServiceAuditLog.create({
-                actorUserId: svc.clientId,
-                clientId: svc.clientId,
-                serviceId: svc._id,
-                action: 'SUSPEND',
-                beforeSnapshot: { status: beforeStatus, autoSuspendAt: svc.meta?.autoSuspendAt },
-                afterSnapshot: { status: svc.status, suspendedAt: svc.suspendedAt, reason: svc.meta?.suspendReason }
-            });
-
-            try {
-                await ServiceActionJob.create({
-                    serviceId: svc._id,
-                    action: ServiceActionType.SUSPEND,
-                    status: ProvisioningJobStatus.QUEUED,
-                });
-            } catch (err: any) {
-                if (err.code !== 11000) {
-                    console.error('Failed to create scheduled SUSPEND service action job: ', err);
-                }
+        const overdue = Invoice.find({
+            status: { $in: [InvoiceStatus.UNPAID, InvoiceStatus.OVERDUE] },
+            dueDate: { $lte: cutoff },
+            'items.meta.serviceId': { $exists: true },
+        }).select('invoiceNumber items.meta').lean().cursor();
+        for await (const invoice of overdue) {
+            const services = await Service.find({
+                _id: { $in: invoice.items.map((item) => item.meta?.serviceId).filter(Boolean) },
+                status: ServiceStatus.ACTIVE,
+                type: { $ne: ServiceType.DOMAIN },
+            }).select('_id').lean();
+            for (const service of services) {
+                await suspend(service, SuspensionSource.BILLING, `Overdue unpaid invoice: ${invoice.invoiceNumber}`, invoice._id);
             }
-            suspendedCount++;
         }
 
-        return suspendedCount;
+        const expired = await Service.find({
+            status: ServiceStatus.ACTIVE,
+            autoRenew: false,
+            type: { $ne: ServiceType.DOMAIN },
+            billingCycle: { $ne: BillingCycle.ONE_TIME },
+            nextDueDate: { $lte: cutoff },
+        }).select('_id').lean();
+        for (const service of expired) {
+            await suspend(service, SuspensionSource.EXPIRED, 'Paid period ended and auto-renew is off');
+        }
+
+        const scheduled = await Service.find({
+            status: ServiceStatus.ACTIVE,
+            'meta.autoSuspendAt': { $type: 'string', $lte: now.toISOString() },
+        }).select('_id').lean();
+        for (const service of scheduled) {
+            await suspend(service, SuspensionSource.ADMIN, 'Scheduled by staff');
+        }
+        return queued;
     }
 }
 

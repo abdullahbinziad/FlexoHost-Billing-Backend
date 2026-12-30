@@ -117,6 +117,8 @@ interface Config {
             isLive: boolean;
         };
     };
+    /** Background work. Set runInApi to false when a separate worker process runs. */
+    jobs: { runInApi: boolean; eventPollMs: number };
     cron: {
         enabled: boolean;
         runOnStart: boolean;
@@ -130,6 +132,8 @@ interface Config {
         provisioningWorkerIntervalMs: number;
         domainSyncIntervalMs: number;
         domainRenewalWorkerIntervalMs: number;
+        paymentCheckIntervalMs: number;
+        reconciliationIntervalMs: number;
     };
     automationAlerts: {
         enabled: boolean;
@@ -298,6 +302,10 @@ const config: Config = {
         clientSecret: process.env.GOOGLE_CLIENT_SECRET || '',
         redirectUri: process.env.GOOGLE_REDIRECT_URI?.trim() || '',
     },
+    jobs: {
+        runInApi: (process.env.RUN_JOBS_IN_API || 'true').toLowerCase() !== 'false',
+        eventPollMs: parseInt(process.env.EVENT_POLL_MS || '5000', 10),
+    },
     cron: {
         enabled: (process.env.CRON_ENABLED || 'true').toLowerCase() !== 'false',
         runOnStart: (process.env.CRON_RUN_ON_START || 'false').toLowerCase() === 'true',
@@ -307,10 +315,12 @@ const config: Config = {
         invoiceRemindersIntervalMs: parseInt(process.env.CRON_INVOICE_REMINDERS_INTERVAL_MS || `${6 * 60 * 60 * 1000}`, 10),
         terminationsIntervalMs: parseInt(process.env.CRON_TERMINATIONS_INTERVAL_MS || `${12 * 60 * 60 * 1000}`, 10),
         usageSyncIntervalMs: parseInt(process.env.CRON_USAGE_SYNC_INTERVAL_MS || `${30 * 60 * 1000}`, 10),
-        actionWorkerIntervalMs: parseInt(process.env.CRON_ACTION_WORKER_INTERVAL_MS || `${5 * 60 * 1000}`, 10),
+        actionWorkerIntervalMs: parseInt(process.env.CRON_ACTION_WORKER_INTERVAL_MS || `${1 * 60 * 1000}`, 10),
         provisioningWorkerIntervalMs: parseInt(process.env.CRON_PROVISIONING_WORKER_INTERVAL_MS || `${2 * 60 * 1000}`, 10),
         domainSyncIntervalMs: parseInt(process.env.CRON_DOMAIN_SYNC_INTERVAL_MS || `${60 * 60 * 1000}`, 10),
         domainRenewalWorkerIntervalMs: parseInt(process.env.CRON_DOMAIN_RENEWAL_WORKER_INTERVAL_MS || `${5 * 60 * 1000}`, 10),
+        paymentCheckIntervalMs: parseInt(process.env.CRON_PAYMENT_CHECK_INTERVAL_MS || `${10 * 60 * 1000}`, 10),
+        reconciliationIntervalMs: parseInt(process.env.CRON_RECONCILIATION_INTERVAL_MS || `${24 * 60 * 60 * 1000}`, 10),
     },
     automationAlerts: {
         enabled: (process.env.AUTOMATION_ALERTS_ENABLED || 'true').toLowerCase() !== 'false',

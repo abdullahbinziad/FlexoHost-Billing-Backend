@@ -1,9 +1,13 @@
 import mongoose from 'mongoose';
+import type { ClientSession } from 'mongoose';
+import logger from '../../utils/logger';
+import { withTransaction } from '../../utils/transaction';
+import { settlementService } from '../billing/settlement.service';
+import { sendInvoiceCreatedEmail } from '../invoice/invoice-email.service';
+import invoiceService from '../invoice/invoice.service';
 import BillableItem from './billable-item.model';
 import Client from '../client/client.model';
-import Invoice from '../invoice/invoice.model';
-import { InvoiceStatus, InvoiceItemType } from '../invoice/invoice.interface';
-import { getNextSequence, formatSequenceId } from '../../models/counter.model';
+import { IInvoiceDocument, InvoiceItemType } from '../invoice/invoice.interface';
 import { getBillingSettings } from '../billing-settings/billing-settings.service';
 import { auditLogSafe } from '../activity-log/activity-log.service';
 import { InvoiceAction, RecurUnit } from './billable-item.interface';
@@ -16,8 +20,11 @@ export class BillableItemService {
         const step = Math.max(1, Number(every || 1));
         if (unit === RecurUnit.DAY) next.setDate(next.getDate() + step);
         else if (unit === RecurUnit.WEEK) next.setDate(next.getDate() + step * 7);
-        else if (unit === RecurUnit.MONTH) next.setMonth(next.getMonth() + step);
-        else if (unit === RecurUnit.YEAR) next.setFullYear(next.getFullYear() + step);
+        else {
+            const day = next.getDate();
+            next.setMonth(next.getMonth() + (unit === RecurUnit.YEAR ? step * 12 : step));
+            if (next.getDate() !== day) next.setDate(0); // 31 January + 1 month is the last day of February
+        }
         return next;
     }
 
@@ -160,132 +167,98 @@ export class BillableItemService {
         return result;
     }
 
-    /**
-     * Process due billable items that require cron invoicing.
-     * Idempotency is enforced by a run key embedded in invoice item meta.
-     */
+    /** Invoice every item that is due. Item and invoice are saved together, so nothing is billed twice. */
     async processRecurringDueItems(source: 'cron' | 'manual' = 'cron') {
         const now = new Date();
-        const settings = await getBillingSettings();
-        const invoiceDueDays = settings.invoiceDueDays ?? 7;
-
+        const { invoiceDueDays } = await getBillingSettings();
         const dueItems = await BillableItem.find({
             dueDate: { $lte: now },
+            invoiced: { $ne: true },
             invoiceAction: { $in: [InvoiceAction.RECUR, InvoiceAction.INVOICE_ON_CRON] },
-        }).lean();
+        }).select('_id').lean();
 
-        let processed = 0;
-        let createdInvoices = 0;
-        let skippedExisting = 0;
-        let failed = 0;
-
-        for (const item of dueItems) {
-            processed += 1;
+        const result = { processed: dueItems.length, createdInvoices: 0, skippedExisting: 0, failed: 0 };
+        for (const { _id } of dueItems) {
             try {
-                const runSequence = Number(item.invoiceCount || 0) + 1;
-                const runKey = `${String(item._id)}:${runSequence}`;
-                const existing = await Invoice.findOne({
-                    'items.meta.billableItemId': item._id,
-                    'items.meta.billableRunKey': runKey,
-                })
-                    .select('_id')
-                    .lean();
-                if (existing) {
-                    skippedExisting += 1;
+                const invoice = await withTransaction((session) => this.invoiceDueItem(_id, now, invoiceDueDays ?? 7, session));
+                if (!invoice) {
+                    result.skippedExisting += 1;
                     continue;
                 }
-
-                const client = await Client.findById(item.clientId).lean();
-                if (!client) {
-                    failed += 1;
-                    continue;
-                }
-
-                const seq = await getNextSequence('invoice');
-                const invoiceNumber = formatSequenceId('INV', seq);
-                const dueDate = new Date(now);
-                dueDate.setDate(dueDate.getDate() + Math.max(0, invoiceDueDays));
-
-                const amount = Number(item.amount || 0);
-                const invoice = await Invoice.create({
-                    clientId: item.clientId,
-                    invoiceNumber,
-                    status: InvoiceStatus.UNPAID,
-                    invoiceDate: now,
-                    dueDate,
-                    billedTo: {
-                        companyName: (client as any).companyName || '',
-                        customerName: `${(client as any).firstName || ''} ${(client as any).lastName || ''}`.trim() || 'Client',
-                        address: (client as any).address?.street || 'N/A',
-                        country: (client as any).address?.country || 'N/A',
-                    },
-                    items: [
-                        {
-                            type: InvoiceItemType.HOSTING,
-                            description: item.description,
-                            amount,
-                            meta: {
-                                billableItemId: item._id,
-                                billableRunKey: runKey,
-                                source: 'billable_item_recurring',
-                            },
-                        },
-                    ],
-                    currency: item.currency || DEFAULT_CURRENCY,
-                    subTotal: amount,
-                    total: amount,
-                    balanceDue: amount,
-                    credit: 0,
-                });
-
-                const nextInvoiceCount = runSequence;
-                const updateData: Record<string, unknown> = {
-                    invoiced: true,
-                    invoiceId: invoice._id,
-                    invoiceCount: nextInvoiceCount,
-                };
-
-                if (item.invoiceAction === InvoiceAction.RECUR) {
-                    const maxCount = Number(item.recurCount || 0);
-                    const reachedLimit = maxCount > 0 && nextInvoiceCount >= maxCount;
-                    if (reachedLimit) {
-                        updateData.invoiceAction = InvoiceAction.DONT_INVOICE;
-                    } else {
-                        const recurUnit = (item.recurUnit as RecurUnit) || RecurUnit.MONTH;
-                        const recurEvery = Number(item.recurEvery || 1);
-                        updateData.dueDate = this.addRecurInterval(new Date(item.dueDate), recurEvery, recurUnit);
-                        updateData.invoiced = false;
-                        updateData.invoiceId = null;
-                    }
-                }
-
-                await BillableItem.updateOne({ _id: item._id }, { $set: updateData });
-                createdInvoices += 1;
-
+                result.createdInvoices += 1;
                 auditLogSafe({
-                    message: `Billable item ${String(item._id)} invoiced as ${invoiceNumber}`,
+                    message: `Billable item ${_id} invoiced as ${invoice.invoiceNumber}`,
                     type: 'invoice_auto_generated',
                     category: 'invoice',
                     actorType: 'system',
                     source,
-                    clientId: String(item.clientId),
+                    clientId: String(invoice.clientId),
                     invoiceId: String(invoice._id),
-                    meta: {
-                        billableItemId: String(item._id),
-                        runKey,
-                    },
+                    meta: { billableItemId: String(_id) },
                 });
-            } catch {
-                failed += 1;
+                if (invoice.balanceDue <= 0) {
+                    await settlementService.settleZeroInvoice(invoice._id.toString());
+                    continue;
+                }
+                await sendInvoiceCreatedEmail(invoice, { source }).catch((error: any) =>
+                    logger.warn(`[BillableItem] Invoice email failed: ${error?.message || error}`)
+                );
+            } catch (error: any) {
+                result.failed += 1;
+                logger.error(`[BillableItem] ${_id} could not be invoiced: ${error?.message || error}`);
             }
         }
+        return result;
+    }
 
-        return {
-            processed,
-            createdInvoices,
-            skippedExisting,
-            failed,
-        };
+    private async invoiceDueItem(
+        itemId: unknown,
+        now: Date,
+        invoiceDueDays: number,
+        session: ClientSession
+    ): Promise<IInvoiceDocument | null> {
+        const item = await BillableItem.findById(itemId).session(session);
+        if (!item || item.invoiced || item.dueDate > now) return null;
+        const client: any = await Client.findById(item.clientId).session(session).lean();
+        if (!client) throw new Error('Client not found');
+
+        const dueDate = new Date(now);
+        dueDate.setDate(dueDate.getDate() + Math.max(0, invoiceDueDays));
+        const invoice = await invoiceService.createInvoice(
+            {
+                clientId: item.clientId as any,
+                currency: item.currency || DEFAULT_CURRENCY,
+                dueDate,
+                billedTo: {
+                    companyName: client.companyName || '',
+                    customerName: [client.firstName, client.lastName].filter(Boolean).join(' ').trim() || 'Customer',
+                    address: client.address?.street || 'N/A',
+                    country: client.address?.country || 'N/A',
+                },
+                items: [
+                    {
+                        type: InvoiceItemType.HOSTING,
+                        description: item.description,
+                        amount: Number(item.amount || 0),
+                        meta: { billableItemId: item._id, source: 'billable_item_recurring' },
+                    },
+                ],
+            },
+            { session, sendEmail: false }
+        );
+
+        item.invoiceCount = Number(item.invoiceCount || 0) + 1;
+        const limit = Number(item.recurCount || 0);
+        const again = item.invoiceAction === InvoiceAction.RECUR && (limit === 0 || item.invoiceCount < limit);
+        if (again) {
+            item.dueDate = this.addRecurInterval(item.dueDate, Number(item.recurEvery || 1), (item.recurUnit as RecurUnit) || RecurUnit.MONTH);
+        } else {
+            item.invoiced = true;
+            item.invoiceId = invoice._id as any;
+            item.invoiceAction = InvoiceAction.DONT_INVOICE;
+        }
+        await item.save({ session });
+        return invoice;
     }
 }
 

@@ -41,6 +41,7 @@ import adminSettingsRoutes from './modules/admin-settings/admin-settings.routes'
 import whmcsMigrationRoutes from './modules/whmcs-migration/whmcs-migration.routes';
 import roleRoutes from './modules/role/role.routes';
 import billableItemRoutes from './modules/billable-item/billable-item.routes';
+import billingRoutes from './modules/billing/billing.routes';
 import csrfRoutes from './modules/csrf/csrf.routes';
 
 
@@ -188,6 +189,7 @@ app.use(`${apiBase}/whm`, whmRoutes);
 app.use(`${apiBase}/domains`, domainRoutes);
 app.use(`${apiBase}/payment`, paymentRoutes);
 app.use(`${apiBase}/invoices`, invoiceRoutes);
+app.use(`${apiBase}/billing`, billingRoutes);
 app.use(`${apiBase}/orders`, orderRoutes);
 app.use(`${apiBase}/services`, serviceRoutes);
 app.use(`${apiBase}/servers`, serverRoutes);

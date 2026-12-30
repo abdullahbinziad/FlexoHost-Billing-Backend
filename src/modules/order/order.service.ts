@@ -23,7 +23,7 @@ import { promotionService } from '../promotion/promotion.service';
 import { OrderStatus } from './order.interface';
 import { DomainActionType } from './order-item.interface';
 import { TLDModel } from '../domain/tld/tld.model';
-import { ServiceType, ServiceStatus, normalizeBillingCycle } from '../services/types/enums';
+import { ProvisioningJobStatus, ServiceType, ServiceStatus, normalizeBillingCycle } from '../services/types/enums';
 import { ControlPanelType } from '../services/models/hosting-details.model';
 import logger from '../../utils/logger';
 import { escapeRegex } from '../../utils/string.util';
@@ -32,6 +32,9 @@ import { AffiliateReferralSource } from '../affiliate/affiliate.types';
 import { getBillingSettings } from '../billing-settings/billing-settings.service';
 import { SUPPORTED_CURRENCIES } from '../../config/currency.config';
 import { InvoiceStatus } from '../invoice/invoice.interface';
+import { settlementService } from '../billing/settlement.service';
+import { getFreeDomainType, releaseStock, takeStock } from './order-product.util';
+import ProvisioningJob from '../services/models/provisioning-job.model';
 import { serviceRepository } from '../services/repositories';
 import { getDetailPersister } from '../services/provisioning/detail-persisters';
 import { provisioningProviderRegistry } from '../services/provisioning/provider-registry';
@@ -42,15 +45,10 @@ import { getCyclePricing, getRenewalPrice } from './order-pricing.util';
 import type { WhmApiClient } from '../whm/whm-api-client';
 import serviceNotificationService from '../services/core/service-notification.service';
 
-/** Default payment methods for admin order creation (extend via settings if needed) */
+/** Only methods that really work. Add a gateway here once it is connected. */
 const DEFAULT_PAYMENT_METHODS = [
-    { id: 'manual', name: 'Manual / Bank Transfer' },
-    { id: 'invoice', name: 'Invoice' },
-    { id: 'stripe', name: 'Stripe' },
-    { id: 'paypal', name: 'PayPal' },
     { id: 'sslcommerz', name: 'SSLCommerz' },
-    { id: 'bkash', name: 'bKash' },
-    { id: 'nagad', name: 'Nagad' },
+    { id: 'manual', name: 'Manual / Bank Transfer' },
 ];
 let provisioningProvidersRegistered = false;
 
@@ -142,8 +140,8 @@ async function findCpanelUsernameOnServerAfterCreateFailure(
             const dom = normalizeHostingDomainForMatch(String(row.domain ?? row.servername ?? ''));
             const user = String(row.user ?? row.username ?? '').trim();
             if (!user) continue;
-            if (targetDom && dom && dom === targetDom) return user;
-            if (expectLower && user.toLowerCase() === expectLower) return user;
+            // Both must match. An account with this domain but another user name belongs to someone else.
+            if (targetDom && dom === targetDom && user.toLowerCase() === expectLower) return user;
         }
     } catch (e: any) {
         logger.warn(`[Hosting] listAccounts during reconcile failed: ${e?.message || e}`);
@@ -187,6 +185,7 @@ class OrderService {
 
         const session = await mongoose.startSession();
         session.startTransaction();
+        let committed = false;
 
         try {
             // 1. Identify Client and User
@@ -270,6 +269,7 @@ class OrderService {
                 const qty = Math.max(1, parseInt(String(payload.qty || 1), 10) || 1);
                 const hostingTotalSingle = hostingSubtotal + hostingSetupFee;
                 const hostingTotal = hostingTotalSingle * qty;
+                await takeStock(product, qty, session);
 
                 total = hostingTotal;
                 subtotal = hostingSubtotal * qty;
@@ -351,6 +351,8 @@ class OrderService {
 
                 let domainPrice = isRegister ? periodPricing.register : periodPricing.transfer;
                 const domainRecurring = getRenewalPrice(periodPricing.renew, domainPrice);
+                const freeDomain = getFreeDomainType(product, billingCycle, tld, period, isRegister);
+                if (freeDomain) domainPrice = 0;
                 const domainPriceOverride = domainData.priceOverride != null
                     ? parseFloat(String(domainData.priceOverride))
                     : NaN;
@@ -384,13 +386,14 @@ class OrderService {
                         tld: tld,
                         period: parseInt(period),
                         years: parseInt(period),
-                        eppCode: isRegister ? undefined : sealSecret(domainData.eppCode)
+                        eppCode: isRegister ? undefined : sealSecret(domainData.eppCode),
+                        ...(freeDomain && { freeDomain }),
                     }
                 });
 
                 invoiceItemsPayloads.push({
                     type: ServiceType.DOMAIN,
-                    description: `Domain ${isRegister ? 'Registration' : 'Transfer'} - ${domainData.domainName} (${period} Year)`,
+                    description: `Domain ${isRegister ? 'Registration' : 'Transfer'} - ${domainData.domainName} (${period} Year)${freeDomain ? ' - free with hosting' : ''}`,
                     amount: domainPrice,
                     meta: { type: 'DOMAIN' }
                 });
@@ -497,6 +500,7 @@ class OrderService {
                 if (orderItem.nameSnapshot) {
                     serviceMeta.adminPackageName = String(orderItem.nameSnapshot).trim();
                 }
+                if (cfg.freeDomain) serviceMeta.freeDomain = String(cfg.freeDomain);
                 const itemType = String(orderItem.type || '').toUpperCase();
                 if (itemType === 'HOSTING') {
                     if (cfg.serverLocation) {
@@ -605,6 +609,12 @@ class OrderService {
             }
 
             await session.commitTransaction();
+            committed = true;
+
+            // Nothing to pay (free product, full discount): go straight to the setup.
+            if (invoice && invoice.balanceDue <= 0) {
+                invoice = await settlementService.settleZeroInvoice(invoice._id.toString());
+            }
 
             const { auditLogSafe } = await import('../activity-log/activity-log.service');
             auditLogSafe({
@@ -732,7 +742,7 @@ class OrderService {
             };
 
         } catch (error) {
-            await session.abortTransaction();
+            if (!committed) await session.abortTransaction();
             throw error;
         } finally {
             session.endSession();
@@ -743,10 +753,14 @@ class OrderService {
         const order = await Order.findById(orderId);
         if (!order) return;
 
-        if (order.status !== OrderStatus.ACTIVE) {
-            order.status = OrderStatus.ACTIVE;
-            await order.save();
-        }
+        if (order.status !== OrderStatus.PROCESSING) return;
+        const services = await Service.find({ orderId: order._id }).select('status').lean();
+        const waiting = services.some((service) =>
+            [ServiceStatus.PENDING, ServiceStatus.PROVISIONING, ServiceStatus.FAILED].includes(service.status)
+        );
+        if (services.length === 0 || waiting) return;
+        order.status = OrderStatus.ACTIVE;
+        await order.save();
     }
 
     async getOrders(filter: any, options: { page?: number; limit?: number } = {}) {
@@ -921,50 +935,109 @@ class OrderService {
         return this.getOrderWithItems(orderId);
     }
 
-    /** Update order status. Admin/staff only. */
-    async updateOrderStatus(orderId: string, status: OrderStatus) {
+    /** Update order status. Admin/staff only. Cancelling also closes the invoice and the services that are not set up yet. */
+    async updateOrderStatus(orderId: string, status: OrderStatus, actorUserId?: string) {
         const _id = this.ensureObjectId(orderId, 'Order ID');
+        if (!Object.values(OrderStatus).includes(status)) throw new Error('Invalid order status');
         const order = await Order.findById(_id);
         if (!order) throw new Error('Order not found');
-        if (!Object.values(OrderStatus).includes(status)) {
-            throw new Error('Invalid order status');
-        }
+
+        const ended = [OrderStatus.CANCELLED, OrderStatus.FRAUD];
+        const wasEnded = ended.includes(order.status);
         order.status = status;
         await order.save();
+        if (ended.includes(status)) await this.closeCancelledOrder(order, actorUserId);
+        else if (wasEnded) await this.reopenCancelledOrder(order, actorUserId);
         return this.getOrderWithItems(orderId);
     }
 
-    /** Bulk update order status. Admin/staff only. */
-    async bulkUpdateOrderStatus(orderIds: string[], status: OrderStatus) {
-        const ids = orderIds.map((id) => this.ensureObjectId(id, 'Order ID'));
-        const result = await Order.updateMany({ _id: { $in: ids } }, { $set: { status } });
-        return { updated: result.modifiedCount, total: ids.length };
+    private async closeCancelledOrder(order: any, actorUserId?: string): Promise<void> {
+        const pending = [ServiceStatus.PENDING, ServiceStatus.PROVISIONING, ServiceStatus.FAILED];
+        const services = await Service.find({ orderId: order._id }).lean();
+        for (const service of services.filter((entry) => pending.includes(entry.status))) {
+            const cancelled = await Service.updateOne(
+                { _id: service._id, status: { $in: pending } },
+                { $set: { status: ServiceStatus.CANCELLED, cancelledAt: new Date(), 'meta.cancelledWithOrder': true } }
+            );
+            if (cancelled.modifiedCount > 0) await releaseStock(service.orderItemId);
+        }
+        await ProvisioningJob.updateMany(
+            { orderId: order._id, status: ProvisioningJobStatus.QUEUED },
+            { $set: { status: ProvisioningJobStatus.CANCELLED, lastError: 'Order cancelled' } }
+        );
+
+        const invoice = order.invoiceId ? await Invoice.findById(order.invoiceId).select('status invoiceNumber').lean() : null;
+        if (invoice && [InvoiceStatus.UNPAID, InvoiceStatus.OVERDUE].includes(invoice.status)) {
+            await settlementService.cancelInvoice(order.invoiceId.toString(), actorUserId);
+        }
+
+        // Switching off a running service or giving money back is a decision for staff.
+        const running = services.filter((entry) => [ServiceStatus.ACTIVE, ServiceStatus.SUSPENDED].includes(entry.status));
+        const open = [
+            running.length > 0 && `${running.length} service(s) are still running: ${running.map((entry) => entry.serviceNumber || entry._id).join(', ')}`,
+            invoice?.status === InvoiceStatus.PAID && `invoice ${invoice.invoiceNumber} is paid`,
+        ].filter(Boolean);
+        if (open.length === 0) return;
+        const message = `Order ${order.orderNumber} was cancelled, but ${open.join(' and ')}. Please check what to do.`;
+        adminAlertService.notify({
+            permission: 'notifications:order_alerts',
+            category: 'order',
+            severity: 'medium',
+            source: 'manual',
+            title: `Cancelled order ${order.orderNumber} needs a check`,
+            message,
+            linkPath: `/admin/orders/${order._id}`,
+            linkLabel: 'View order',
+            clientId: order.clientId?.toString(),
+            orderId: order._id.toString(),
+        }).catch((error: any) => logger.warn(`[Order] Alert failed: ${error?.message || error}`));
     }
 
-    /** Bulk cancel orders (set status to CANCELLED). */
-    async bulkCancelOrders(orderIds: string[]) {
-        return this.bulkUpdateOrderStatus(orderIds, OrderStatus.CANCELLED);
+    private async reopenCancelledOrder(order: any, actorUserId?: string): Promise<void> {
+        const services = await Service.find({ orderId: order._id, status: ServiceStatus.CANCELLED, 'meta.cancelledWithOrder': true }).lean();
+        for (const service of services) {
+            await Service.updateOne(
+                { _id: service._id },
+                { $set: { status: ServiceStatus.PENDING }, $unset: { cancelledAt: 1, 'meta.cancelledWithOrder': 1 } }
+            );
+            await releaseStock(service.orderItemId, -1);
+        }
+        const invoice = order.invoiceId ? await Invoice.findById(order.invoiceId).select('status').lean() : null;
+        if (services.length > 0 && invoice?.status === InvoiceStatus.CANCELLED) {
+            await settlementService.reopenInvoice(order.invoiceId.toString(), { actorUserId });
+        }
+    }
+
+    private async bulkUpdateOrderStatus(orderIds: string[], status: OrderStatus, actorUserId?: string) {
+        const ids = orderIds.map((id) => this.ensureObjectId(id, 'Order ID').toString());
+        let updated = 0;
+        for (const id of ids) {
+            const order = await Order.findById(id).select('status').lean();
+            if (!order || order.status === status) continue;
+            await this.updateOrderStatus(id, status, actorUserId);
+            updated += 1;
+        }
+        return { updated, total: ids.length };
+    }
+
+    /** Bulk cancel orders, with their open invoices and pending services. */
+    async bulkCancelOrders(orderIds: string[], actorUserId?: string) {
+        return this.bulkUpdateOrderStatus(orderIds, OrderStatus.CANCELLED, actorUserId);
     }
 
     /** Bulk accept orders (set status to ACTIVE). */
-    async bulkAcceptOrders(orderIds: string[]) {
-        return this.bulkUpdateOrderStatus(orderIds, OrderStatus.ACTIVE);
+    async bulkAcceptOrders(orderIds: string[], actorUserId?: string) {
+        return this.bulkUpdateOrderStatus(orderIds, OrderStatus.ACTIVE, actorUserId);
     }
 
-    /** Bulk delete orders (soft delete: set meta.deleted). */
-    async bulkDeleteOrders(orderIds: string[]) {
-        const ids = orderIds.map((id) => this.ensureObjectId(id, 'Order ID'));
+    /** Bulk delete orders: cancel them and hide them from the lists. */
+    async bulkDeleteOrders(orderIds: string[], actorUserId?: string) {
+        await this.bulkUpdateOrderStatus(orderIds, OrderStatus.CANCELLED, actorUserId);
         const result = await Order.updateMany(
-            { _id: { $in: ids } },
-            {
-                $set: {
-                    status: OrderStatus.CANCELLED,
-                    'meta.deleted': true,
-                    'meta.deletedAt': new Date(),
-                },
-            }
+            { _id: { $in: orderIds } },
+            { $set: { 'meta.deleted': true, 'meta.deletedAt': new Date() } }
         );
-        return { deleted: result.modifiedCount, total: ids.length };
+        return { deleted: result.modifiedCount, total: orderIds.length };
     }
 
     /** Bulk send message (email) to clients of selected orders. One email per unique client. */
@@ -1235,10 +1308,17 @@ class OrderService {
         }
         const whmClient = whmResult.client;
 
-        let username = buildCpanelUsername(primaryDomain, chosenUsername);
+        // Keep the name of the first attempt, so a retry recognises an account that was created after all.
+        let username = chosenUsername || !existingMeta?.pendingUsername
+            ? buildCpanelUsername(primaryDomain, chosenUsername)
+            : existingMeta.pendingUsername;
         assertValidCpanelUsername(username);
+        if (orderItem?._id) {
+            await OrderItem.updateOne({ _id: orderItem._id }, { $set: { 'meta.pendingUsername': username } });
+        }
 
         const password = chosenPassword || generateHostingAccountPassword();
+        let passwordIsKnown = true;
         const email = clientEmail || `admin@${primaryDomain}`;
         try {
             await whmClient.createAccount({
@@ -1269,6 +1349,10 @@ class OrderService {
 
             if (reconciled) {
                 username = reconciled.slice(0, 16);
+                // Our own earlier attempt created it, maybe with another password. Set the one we are going to send.
+                // An account that staff named by hand may already be in use, so leave that one alone.
+                if (chosenUsername) passwordIsKnown = false;
+                else await whmClient.changePassword(username, password);
                 logger.info(
                     `[Hosting] Reconciled cPanel account after WHM create error (${msg.slice(0, 120)}): domain=${primaryDomain} user=${username}`
                 );
@@ -1335,7 +1419,7 @@ class OrderService {
             dedicatedIp: false,
         };
 
-        return { serverId, accountUsername: username, primaryDomain, whmPackageName, details, actuallyCreated: true, password };
+        return { serverId, accountUsername: username, primaryDomain, whmPackageName, details, actuallyCreated: true, password: passwordIsKnown ? password : undefined };
     }
 
     /**
@@ -1617,6 +1701,7 @@ class OrderService {
             }
         }
 
+        await this.finalizeOrderIfProvisioned(orderId);
         return { results };
     }
 }

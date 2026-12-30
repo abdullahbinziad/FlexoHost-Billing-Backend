@@ -35,6 +35,8 @@ export interface ProvisioningResult {
     error?: string;
     /** Transient password for hosting welcome email only; never persisted */
     password?: string;
+    /** Hosting package used on the server. */
+    packageName?: string;
 }
 
 /**

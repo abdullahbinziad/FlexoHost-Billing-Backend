@@ -86,7 +86,7 @@ export class OrderController {
         if (!validStatuses.includes(status as OrderStatus)) {
             return ApiResponse.error(res, 400, `Invalid status. Use one of: ${validStatuses.join(', ')}`);
         }
-        const updated = await orderService.updateOrderStatus(orderId, status as OrderStatus);
+        const updated = await orderService.updateOrderStatus(orderId, status as OrderStatus, (req as any).user?._id?.toString());
         return ApiResponse.success(res, 200, 'Order status updated', updated);
     });
 
@@ -103,19 +103,19 @@ export class OrderController {
 
     bulkAcceptOrders = catchAsync(async (req: Request, res: Response) => {
         const { orderIds } = req.body as { orderIds: string[] };
-        const result = await orderService.bulkAcceptOrders(orderIds);
+        const result = await orderService.bulkAcceptOrders(orderIds, (req as any).user?._id?.toString());
         return ApiResponse.success(res, 200, `Accepted ${result.updated} of ${result.total} order(s)`, result);
     });
 
     bulkCancelOrders = catchAsync(async (req: Request, res: Response) => {
         const { orderIds } = req.body as { orderIds: string[] };
-        const result = await orderService.bulkCancelOrders(orderIds);
+        const result = await orderService.bulkCancelOrders(orderIds, (req as any).user?._id?.toString());
         return ApiResponse.success(res, 200, `Cancelled ${result.updated} of ${result.total} order(s)`, result);
     });
 
     bulkDeleteOrders = catchAsync(async (req: Request, res: Response) => {
         const { orderIds } = req.body as { orderIds: string[] };
-        const result = await orderService.bulkDeleteOrders(orderIds);
+        const result = await orderService.bulkDeleteOrders(orderIds, (req as any).user?._id?.toString());
         return ApiResponse.success(res, 200, `Deleted ${result.deleted} of ${result.total} order(s)`, result);
     });
 

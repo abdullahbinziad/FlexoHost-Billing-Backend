@@ -10,7 +10,12 @@
 | `API_VERSION` | API path prefix (e.g. v1) |
 | **Database** | |
 | `MONGODB_URI` | Main MongoDB connection (required for transactions: use replica set) |
-| `MONGODB_URI_TEST` | MongoDB for tests |
+| `MONGODB_URI_TEST` | MongoDB replica set for `npm run test:integration`. Every test file creates and drops its own database. |
+| **Background jobs** | |
+| `RUN_JOBS_IN_API` | `true` (default): the API also runs scheduled tasks and the follow-up work after payments. Set `false` on the API when a separate worker (`npm run start:worker`) runs. |
+| `EVENT_POLL_MS` | How often waiting follow-up work is picked up (default 5000). |
+| `CRON_PAYMENT_CHECK_INTERVAL_MS` | How often SSLCommerz is asked about payments whose callback never came (default 10 minutes). |
+| `CRON_RECONCILIATION_INTERVAL_MS` | How often payments, ledger, invoices and services are compared (default 24 hours). |
 | **Auth** | |
 | `JWT_SECRET` | Access token signing (must match frontend if proxy verifies) |
 | `JWT_REFRESH_SECRET` | Refresh token signing |

@@ -1,5 +1,6 @@
 import mongoose, { Schema } from 'mongoose';
 import { IInvoiceDocument, IInvoiceModel, InvoiceStatus, InvoiceItemType } from './invoice.interface';
+import { roundMoney } from '../../utils/money';
 import { DEFAULT_CURRENCY, SUPPORTED_CURRENCIES } from '../../config/currency.config';
 
 const invoiceSchema = new Schema<IInvoiceDocument, IInvoiceModel>(
@@ -107,6 +108,11 @@ const invoiceSchema = new Schema<IInvoiceDocument, IInvoiceModel>(
             type: String,
             trim: true,
         },
+        paidAt: { type: Date },
+        cancelledAt: { type: Date },
+        /** Deleted by staff: kept for the books, hidden from lists. */
+        archivedAt: { type: Date },
+        releaseCount: { type: Number },
     },
     {
         timestamps: true,
@@ -122,16 +128,18 @@ invoiceSchema.statics.isInvoiceNumberTaken = async function (
     return !!invoice;
 };
 
-// Pre-save middleware: validate totals and balance only. FX snapshot is set in service at invoice date.
-invoiceSchema.pre('save', function (next) {
+invoiceSchema.index({ status: 1, dueDate: 1 });
+invoiceSchema.index({ clientId: 1, createdAt: -1 });
+invoiceSchema.index({ 'items.meta.serviceId': 1, status: 1 });
+invoiceSchema.index({ status: 1, paidAt: 1 });
+
+// Keep the totals consistent with the items. FX snapshot is set in service at invoice date.
+invoiceSchema.pre('validate', function (next) {
     const invoice = this as IInvoiceDocument;
 
-    const calculatedSubTotal = invoice.items.reduce((acc, item) => acc + item.amount, 0);
-    const discount = invoice.discount ?? 0;
-
-    invoice.subTotal = calculatedSubTotal;
-    invoice.total = Math.max(0, invoice.subTotal - discount);
-    invoice.balanceDue = invoice.total - invoice.credit;
+    invoice.subTotal = roundMoney(invoice.items.reduce((acc, item) => acc + (item.amount || 0), 0));
+    invoice.total = roundMoney(Math.max(0, invoice.subTotal - (invoice.discount ?? 0)));
+    invoice.balanceDue = roundMoney(invoice.total - (invoice.credit ?? 0));
 
     if (invoice.isNew) {
         invoice.status = InvoiceStatus.UNPAID;

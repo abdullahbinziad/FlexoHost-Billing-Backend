@@ -1,6 +1,10 @@
 import { serviceRepository, hostingDetailsRepository } from '../repositories';
 import { IService } from '../service.interface';
-import { ServiceType } from '../types/enums';
+import { BillingCycle, ServiceStatus, ServiceType } from '../types/enums';
+import { isValidObjectId } from 'mongoose';
+import ApiError from '../../../utils/apiError';
+import { auditLogSafe } from '../../activity-log/activity-log.service';
+import Service from '../service.model';
 import { serverService } from '../../server/server.service';
 import Server from '../../server/server.model';
 import OrderItem from '../../order/order-item.model';
@@ -53,6 +57,37 @@ export function resolveShortcutTarget(shortcutKey: string): { service: 'cpaneld'
 }
 
 export class ServiceClientService {
+    async assertOwned(clientId: string, serviceId: string): Promise<void> {
+        const owned = isValidObjectId(serviceId) && (await Service.exists({ _id: serviceId, clientId }));
+        if (!owned) throw new ApiError(404, 'Service not found');
+    }
+
+    /** With auto-renew off there are no more renewal invoices and the service ends after the paid period. */
+    async setAutoRenew(clientId: string, serviceId: string, enabled: boolean, actorUserId?: string): Promise<IService> {
+        await this.assertOwned(clientId, serviceId);
+        const service = await Service.findOneAndUpdate(
+            {
+                _id: serviceId,
+                status: { $nin: [ServiceStatus.TERMINATED, ServiceStatus.CANCELLED] },
+                billingCycle: { $ne: BillingCycle.ONE_TIME },
+            },
+            { $set: { autoRenew: enabled } },
+            { new: true }
+        );
+        if (!service) throw new ApiError(400, 'This service has ended or is not renewed');
+        auditLogSafe({
+            message: `Auto-renew ${enabled ? 'enabled' : 'disabled'} for ${service.serviceNumber || serviceId}`,
+            type: 'service_updated' as any,
+            category: 'service',
+            actorType: 'user',
+            actorId: actorUserId,
+            source: 'manual',
+            clientId,
+            serviceId,
+        });
+        return service;
+    }
+
     async listServices(
         clientId: string,
         opts: { type?: ServiceType; status?: any; page?: number; limit?: number; serviceIds?: string[]; types?: string[] } = {}

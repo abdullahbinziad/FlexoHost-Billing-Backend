@@ -130,3 +130,11 @@ export async function setRate(date: Date, currency: string, rateToBase: number):
         { upsert: true, new: true }
     );
 }
+
+/** Convert with today's rate, for settings that hold one amount for all currencies. */
+export function convertAmount(amount: number, from: string, to: string): number {
+    if (from === to) return round2(amount);
+    const rates = getExchangeRatesToBase();
+    if (!rates[from] || !rates[to]) throw new Error(`No exchange rate from ${from} to ${to}`);
+    return round2((amount * rates[from]) / rates[to]);
+}

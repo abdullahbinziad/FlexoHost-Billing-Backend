@@ -1,24 +1,18 @@
-import { IPaymentGateway, IPaymentInitData } from './payment.interface';
-import SslCommerzPayment from './gateways/sslcommerz';
-import ApiError from '../../utils/apiError';
-import Order from '../order/order.model';
-import Invoice from '../invoice/invoice.model';
-import invoiceService from '../invoice/invoice.service';
-import { OrderStatus } from '../order/order.interface';
-import { InvoiceStatus } from '../invoice/invoice.interface';
 import mongoose from 'mongoose';
-import { handleInvoicePaid } from '../services/core';
-import serviceLifecycleService from '../services/core/service-lifecycle.service';
-import Client from '../client/client.model';
-import User from '../user/user.model';
-import PaymentTransaction from '../transaction/transaction.model';
-import { TransactionStatus, TransactionType } from '../transaction/transaction.interface';
-import { buildPaymentFxSnapshot } from '../exchange-rate/fx.service';
-import notificationService from '../notification/notification.service';
+import ApiError from '../../utils/apiError';
 import config from '../../config';
+import { nextAttemptAfter } from '../../utils/backoff';
 import logger from '../../utils/logger';
-import { affiliateService } from '../affiliate/affiliate.service';
-import { assertPaymentMatchesInvoice } from './payment-validation.util';
+import { OPEN_INVOICE_STATUSES, PaymentSource, settlementService } from '../billing/settlement.service';
+import Client from '../client/client.model';
+import Invoice from '../invoice/invoice.model';
+import { adminAlertService } from '../notification/admin-alert.service';
+import Order from '../order/order.model';
+import User from '../user/user.model';
+import SslCommerzPayment from './gateways/sslcommerz';
+import PaymentAttempt, { PaymentAttemptStatus } from './payment-attempt.model';
+import { IPaymentGateway, IPaymentInitData } from './payment.interface';
+import { parsePaidAmount } from './payment-validation.util';
 import {
     assertSameTransaction,
     invoiceIdFromTransactionId,
@@ -26,8 +20,13 @@ import {
     pickGatewayTransaction,
     resolvePaidAmount,
 } from './verified-payment.util';
-import { sendPaymentSuccessEmail } from '../invoice/invoice-email.service';
-import { adminAlertService } from '../notification/admin-alert.service';
+
+/** How long a payment that was started may still be confirmed by the gateway. */
+const ATTEMPT_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+
+const GATEWAY_LABELS: Record<string, string> = {
+    sslcommerz: 'SSLCommerz (card, mobile banking, net banking)',
+};
 
 class PaymentService {
     private gateways: Map<string, IPaymentGateway> = new Map();
@@ -52,6 +51,11 @@ class PaymentService {
             throw new ApiError(400, `Payment gateway ${gatewayName} not configured`);
         }
         return gateway;
+    }
+
+    /** Gateways that are really connected. Payment screens show only these. */
+    listGateways(): Array<{ id: string; name: string }> {
+        return [...this.gateways.keys()].map((id) => ({ id, name: GATEWAY_LABELS[id] ?? id }));
     }
 
     async initPayment(data: IPaymentInitData, gatewayName?: string): Promise<any> {
@@ -94,11 +98,14 @@ class PaymentService {
     async payInvoice(invoiceId: string, gatewayName?: string, requesterClientId?: string): Promise<any> {
         const invoice = await Invoice.findById(invoiceId);
         if (!invoice) throw new ApiError(404, 'Invoice not found');
-        if (invoice.status === InvoiceStatus.PAID) throw new ApiError(400, 'Invoice already paid');
 
         if (requesterClientId && invoice.clientId?.toString() !== requesterClientId) {
             throw new ApiError(403, 'You do not have permission to pay this invoice');
         }
+        if (!OPEN_INVOICE_STATUSES.includes(invoice.status)) {
+            throw new ApiError(400, `Invoice is already ${invoice.status.toLowerCase()}`);
+        }
+        if (invoice.balanceDue <= 0) throw new ApiError(400, 'Nothing to pay on this invoice');
 
         const client = await Client.findById(invoice.clientId);
         if (!client) throw new ApiError(404, 'Client not found');
@@ -135,10 +142,23 @@ class PaymentService {
         };
 
         const gateway = this.getGateway(gatewayName);
+        await PaymentAttempt.create({
+            gateway: gateway.name,
+            tranId: tran_id,
+            invoiceId: invoice._id,
+            clientId: invoice.clientId,
+            amount: invoice.balanceDue,
+            currency: invoice.currency,
+            nextCheckAt: nextAttemptAfter(3),
+        });
         return gateway.init(paymentData);
     }
 
-    async handlePaymentSuccess(validationData: any, gatewayName?: string): Promise<any> {
+    async handlePaymentSuccess(
+        validationData: any,
+        gatewayName?: string,
+        source: PaymentSource = 'webhook'
+    ): Promise<any> {
         const gateway = this.getGateway(gatewayName);
         const result = await this.fetchVerifiedTransaction(validationData, gateway);
 
@@ -155,174 +175,35 @@ class PaymentService {
                 throw new ApiError(400, 'Invoice ID not found in transaction data');
             }
 
-            const invoice = await Invoice.findById(invoiceId);
+            const invoice = await Invoice.findById(invoiceId).select('currency').lean();
             if (!invoice) throw new ApiError(404, 'Invoice not found');
 
             const gatewayId = gatewayName || this.defaultGateway;
+            const paid = resolvePaidAmount(result, invoice.currency);
+            const { amount, currency } = parsePaidAmount(paid.amount, paid.currency);
 
-            const existingTransaction = await PaymentTransaction.findOne({
+            // From here on the money is real. Whatever state the invoice is in, it gets recorded.
+            const settled = await settlementService.recordPayment({
+                invoiceId,
+                amount,
+                currency,
                 gateway: gatewayId,
                 externalTransactionId: transactionId,
-                status: TransactionStatus.SUCCESS,
-            })
-                .select('_id')
-                .lean()
-                .exec();
-
-            if (existingTransaction) {
-                return { message: 'Already processed', invoiceId: invoice._id, tran_id: transactionId };
-            }
-
-            const paid = resolvePaidAmount(result, invoice.currency);
-            const { amount, currency } = assertPaymentMatchesInvoice({
-                invoiceBalanceDue: invoice.balanceDue,
-                invoiceCurrency: invoice.currency,
-                paidAmount: paid.amount,
-                paidCurrency: paid.currency,
+                gatewayPayload: result,
+                source,
             });
+            await PaymentAttempt.updateOne(
+                { gateway: gatewayId, tranId: transactionId },
+                { $set: { status: PaymentAttemptStatus.SUCCESS } }
+            ).catch((error: any) => logger.warn(`[Payment] Could not close attempt ${transactionId}: ${error?.message || error}`));
 
-            if (invoice.status === InvoiceStatus.PAID) {
-                return { message: 'Already paid', invoiceId: invoice._id, tran_id: transactionId };
-            }
-
-            const session = await mongoose.startSession();
-            session.startTransaction();
-
-            try {
-                // 1. Update Invoice
-                invoice.status = InvoiceStatus.PAID;
-                invoice.credit = invoice.total;
-                invoice.balanceDue = 0;
-                invoice.paymentMethod = gatewayId;
-                await invoice.save({ session });
-
-                // 2. Determine if it has an Order to fulfill
-                let orderUserId: mongoose.Types.ObjectId | undefined;
-                if (invoice.orderId) {
-                    const order = await Order.findById(invoice.orderId).session(session);
-                    if (order) {
-                        order.status = OrderStatus.PROCESSING; // Triggers provisioning if applicable
-                        order.paidAt = new Date();
-                        order.meta = order.meta || {};
-                        order.meta.paymentMethod = gatewayId;
-                        order.meta.transactionId = transactionId;
-                        orderUserId = order.userId as any;
-                        await order.save({ session });
-                    }
-                }
-
-                // 3. Record payment transaction (with FX snapshot at payment date)
-                const paymentDate = new Date();
-                const { snapshot: paymentFx, isLegacy: paymentFxLegacy } = await buildPaymentFxSnapshot(
-                    amount,
-                    currency,
-                    paymentDate
-                );
-
-                await PaymentTransaction.create(
-                    [
-                        {
-                            invoiceId: invoice._id,
-                            orderId: invoice.orderId,
-                            clientId: invoice.clientId as any,
-                            userId: orderUserId,
-                            gateway: gatewayId,
-                            type: TransactionType.CHARGE,
-                            status: TransactionStatus.SUCCESS,
-                            amount,
-                            currency,
-                            paymentDate,
-                            fxSnapshot: paymentFx,
-                            fxSnapshotLegacy: paymentFxLegacy,
-                            externalTransactionId: transactionId,
-                            gatewayPayload: result,
-                        },
-                    ],
-                    { session }
-                );
-
-                await session.commitTransaction();
-
-                // Provisioning jobs run outside the payment txn; only queue after commit so unpaid invoices never get jobs if commit fails.
-                await handleInvoicePaid(invoice._id as any);
-
-                // Sync invoice FX snapshot (balanceDueInBase = 0)
-                const updatedInvoice = await Invoice.findById(invoice._id);
-                if (updatedInvoice) await invoiceService.setInvoiceFxSnapshot(updatedInvoice);
-                await affiliateService.processPaidInvoice(invoice._id.toString());
-
-                // Unsuspend outside session because it might call HTTP hooks
-                await serviceLifecycleService.convertTrialServicesForPaidInvoice(invoice._id as any);
-                await serviceLifecycleService.onInvoicePaidUnsuspend(invoice._id as any);
-                await serviceLifecycleService.applyRenewalPayment(invoice._id as any);
-
-                const clientDoc = await Client.findById(invoice.clientId).select('user contactEmail firstName lastName').lean();
-                const notificationUserId = clientDoc?.user || orderUserId || invoice.clientId;
-                await notificationService.create({
-                    userId: notificationUserId as any,
-                    clientId: invoice.clientId as any,
-                    category: 'billing',
-                    title: `Payment received for Invoice ${invoice.invoiceNumber}`,
-                    message: `We received your payment of ${amount} ${currency} via ${gatewayId}.`,
-                    linkPath: `/invoices/${invoice._id.toString()}`,
-                    linkLabel: 'View invoice',
-                    meta: {
-                        invoiceId: invoice._id.toString(),
-                        tran_id: transactionId,
-                    },
-                });
-                sendPaymentSuccessEmail(invoice._id.toString(), {
-                    transactionId: transactionId || 'N/A',
-                    amountPaid: amount,
-                    paymentDate: new Date(),
-                    paymentMethodLabel: gatewayId === 'sslcommerz' ? 'Card / Mobile Banking' : gatewayId,
-                    source: 'webhook',
-                }).catch(() => {});
-
-                const { auditLogSafe } = await import('../activity-log/activity-log.service');
-                auditLogSafe({
-                    message: `Payment received for Invoice ${invoice.invoiceNumber} via ${gatewayId}: ${amount} ${currency}`,
-                    type: 'payment_received',
-                    category: 'payment',
-                    actorType: 'system',
-                    source: 'webhook',
-                    clientId: (invoice.clientId as any)?.toString(),
-                    invoiceId: invoice._id.toString(),
-                    status: 'success',
-                    meta: { gateway: gatewayId, transactionId: transactionId ? '[REDACTED]' : undefined },
-                });
-                adminAlertService.notify({
-                    permission: 'notifications:payment_alerts',
-                    category: 'payment',
-                    severity: 'medium',
-                    source: 'webhook',
-                    title: `Payment received - ${invoice.invoiceNumber}`,
-                    message: `Payment of ${amount} ${currency} was received via ${gatewayId}.`,
-                    linkPath: `/admin/billing/invoices/${invoice._id.toString()}`,
-                    linkLabel: 'View invoice',
-                    clientId: (invoice.clientId as any)?.toString(),
-                    invoiceId: invoice._id.toString(),
-                    orderId: invoice.orderId?.toString?.(),
-                    meta: {
-                        gateway: gatewayId,
-                        amount,
-                        currency,
-                        transactionId: transactionId ? '[REDACTED]' : undefined,
-                    },
-                }).catch((alertErr: any) => {
-                    logger.warn('[Payment] Admin payment alert failed:', alertErr?.message || alertErr);
-                });
-
-                return { message: 'Payment successful', invoiceId: invoice._id, tran_id: transactionId };
-            } catch (error: any) {
-                await session.abortTransaction();
-                if (error?.code === 11000) {
-                    return { message: 'Already processed', invoiceId: invoice._id, tran_id: transactionId };
-                }
-                throw error;
-            } finally {
-                session.endSession();
-            }
+            return {
+                message: settled.outcome === 'duplicate' ? 'Already processed' : 'Payment successful',
+                outcome: settled.outcome,
+                creditedToWallet: settled.creditedToWallet,
+                invoiceId,
+                tran_id: transactionId,
+            };
         } else {
             const invoiceId = result?.value_a || validationData?.value_a;
             const { auditLogSafe } = await import('../activity-log/activity-log.service');
@@ -371,103 +252,63 @@ class PaymentService {
         }
     }
 
-    /**
-     * Process a mock payment for testing/development
-     * Updates Order -> Invoice -> Service
-     */
+    /** Mark an order as paid without a gateway, for testing. Uses the same path as a real payment. */
     async processMockPayment(orderId: string): Promise<any> {
         if (config.env === 'production') {
             throw new ApiError(403, 'Mock payments are disabled in production');
         }
+        const order = await Order.findById(orderId).select('invoiceId').lean();
+        if (!order) throw new ApiError(404, 'Order not found');
+        const invoice = order.invoiceId ? await Invoice.findById(order.invoiceId).lean() : null;
+        if (!invoice) throw new ApiError(400, 'Order has no invoice');
+        if (!OPEN_INVOICE_STATUSES.includes(invoice.status)) return { message: `Invoice is ${invoice.status}`, orderId };
 
-        const session = await mongoose.startSession();
-        session.startTransaction();
-
-        try {
-            const order = await Order.findById(orderId).session(session);
-            if (!order) {
-                throw new ApiError(404, 'Order not found');
-            }
-
-            if (order.status === OrderStatus.PROCESSING || order.status === OrderStatus.ACTIVE) {
-                await session.abortTransaction();
-                return { message: 'Order already completed', order };
-            }
-
-            // 1. Update Order
-            order.status = OrderStatus.PROCESSING;
-            order.meta = order.meta || {};
-            order.meta.paymentMethod = 'MOCK_PAYMENT';
-            order.meta.transactionId = `MOCK_TRX_${Date.now()}`;
-            order.paidAt = new Date();
-            await order.save({ session });
-
-            // 2. Update Invoice
-            const invoice = await Invoice.findById(order.invoiceId).session(session);
-            if (invoice) {
-                invoice.status = InvoiceStatus.PAID;
-                invoice.credit = invoice.total;
-                invoice.balanceDue = 0;
-                invoice.paymentMethod = 'MOCK_PAYMENT';
-                await invoice.save({ session });
-
-                // Record mock payment transaction (with FX snapshot at payment date)
-                const paymentDate = new Date();
-                const { snapshot: mockFx, isLegacy: mockFxLegacy } = await buildPaymentFxSnapshot(
-                    invoice.total,
-                    invoice.currency,
-                    paymentDate
-                );
-                await PaymentTransaction.create(
-                    [
-                        {
-                            invoiceId: invoice._id,
-                            orderId: order._id,
-                            clientId: invoice.clientId as any,
-                            userId: order.userId as any,
-                            gateway: 'mock',
-                            type: TransactionType.CHARGE,
-                            status: TransactionStatus.SUCCESS,
-                            amount: invoice.total,
-                            currency: invoice.currency,
-                            paymentDate,
-                            fxSnapshot: mockFx,
-                            fxSnapshotLegacy: mockFxLegacy,
-                            externalTransactionId: order.meta.transactionId,
-                            gatewayPayload: null,
-                        },
-                    ],
-                    { session }
-                );
-            }
-
-            await session.commitTransaction();
-
-            const updatedInvoice = await Invoice.findById(order.invoiceId);
-            if (updatedInvoice) await invoiceService.setInvoiceFxSnapshot(updatedInvoice);
-            if (order.invoiceId) {
-                const invId = order.invoiceId as any;
-                await affiliateService.processPaidInvoice(invId.toString());
-                await handleInvoicePaid(invId);
-                await serviceLifecycleService.convertTrialServicesForPaidInvoice(invId);
-                await serviceLifecycleService.onInvoicePaidUnsuspend(invId);
-                await serviceLifecycleService.applyRenewalPayment(invId);
-                sendPaymentSuccessEmail(invId.toString(), {
-                    transactionId: order.meta.transactionId || 'N/A',
-                    amountPaid: updatedInvoice?.total,
-                    paymentDate: new Date(),
-                    paymentMethodLabel: 'Mock payment',
-                    source: 'system',
-                }).catch(() => {});
-            }
-
-            return { message: 'Payment processed successfully', orderId };
-        } catch (error) {
-            await session.abortTransaction();
-            throw error;
-        } finally {
-            session.endSession();
+        if (invoice.balanceDue <= 0) await settlementService.settleZeroInvoice(invoice._id.toString());
+        else {
+            await settlementService.recordPayment({
+                invoiceId: invoice._id.toString(),
+                amount: invoice.balanceDue,
+                currency: invoice.currency,
+                gateway: 'mock',
+                externalTransactionId: `MOCK_TRX_${Date.now()}`,
+                source: 'system',
+            });
         }
+        return { message: 'Payment processed successfully', orderId };
+    }
+
+    /**
+     * Ask the gateway about payments that were started but never reported back, for example because
+     * the callback was lost or our server was down.
+     */
+    async checkOpenAttempts(now: Date = new Date()): Promise<{ checked: number; recovered: number; expired: number }> {
+        const result = { checked: 0, recovered: 0, expired: 0 };
+        const attempts = await PaymentAttempt.find({ status: PaymentAttemptStatus.OPEN, nextCheckAt: { $lte: now } })
+            .sort({ nextCheckAt: 1 })
+            .limit(50);
+        for (const attempt of attempts) {
+            result.checked += 1;
+            try {
+                const gateway = this.getGateway(attempt.gateway);
+                const transaction = await this.fetchVerifiedTransaction({ tran_id: attempt.tranId }, gateway);
+                if (transaction && isGatewaySuccessStatus(transaction.status)) {
+                    await this.handlePaymentSuccess({ tran_id: attempt.tranId }, attempt.gateway, 'cron');
+                    result.recovered += 1;
+                    continue;
+                }
+            } catch (error: any) {
+                logger.warn(`[Payment] Check of ${attempt.tranId} failed: ${error?.message || error}`);
+            }
+            attempt.checks += 1;
+            if (now.getTime() - attempt.createdAt.getTime() > ATTEMPT_WINDOW_MS) {
+                attempt.status = PaymentAttemptStatus.EXPIRED;
+                result.expired += 1;
+            } else {
+                attempt.nextCheckAt = nextAttemptAfter(attempt.checks + 2, now); // 15 min, 1 h, 3 h, 6 h, ...
+            }
+            await attempt.save();
+        }
+        return result;
     }
 }
 

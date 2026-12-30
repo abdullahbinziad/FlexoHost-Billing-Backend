@@ -1,3 +1,5 @@
+import { fromMinor } from '../../utils/money';
+import { walletService } from '../wallet/wallet.service';
 import mongoose from 'mongoose';
 import Client from './client.model';
 import User from '../user/user.model';
@@ -323,6 +325,16 @@ class ClientService {
      * Update client profile
      */
     async updateClient(clientId: string, updateData: IClientUpdate): Promise<any> {
+        if (updateData.accountCreditCurrency) {
+            // Each currency has its own balance: switching shows the other one, it never relabels money.
+            const current = await Client.findById(clientId).select('accountCreditCurrency').lean();
+            if (current?.accountCreditCurrency && current.accountCreditCurrency !== updateData.accountCreditCurrency) {
+                await walletService.ensure(clientId, current.accountCreditCurrency);
+                await Client.updateOne({ _id: clientId }, { $set: { accountCreditBalance: 0 } });
+                const balance = await walletService.getBalance(clientId, updateData.accountCreditCurrency);
+                await Client.updateOne({ _id: clientId }, { $set: { accountCreditBalance: fromMinor(balance) } });
+            }
+        }
         const client = await Client.findByIdAndUpdate(clientId, updateData, {
             new: true,
             runValidators: true,

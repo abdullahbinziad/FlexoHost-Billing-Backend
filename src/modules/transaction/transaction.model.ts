@@ -51,6 +51,9 @@ const paymentTransactionSchema = new Schema<IPaymentTransactionDocument, IPaymen
             required: true,
             min: 0,
         },
+        appliedAmount: { type: Number, min: 0 },
+        recordedManually: { type: Boolean },
+        reversedAt: { type: Date },
         currency: {
             type: String,
             required: true,
@@ -68,6 +71,7 @@ const paymentTransactionSchema = new Schema<IPaymentTransactionDocument, IPaymen
             type: String,
             trim: true,
             index: true,
+            set: (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : undefined),
         },
         gatewayPayload: {
             type: Schema.Types.Mixed,
@@ -83,7 +87,8 @@ paymentTransactionSchema.index(
     {
         unique: true,
         partialFilterExpression: {
-            externalTransactionId: { $exists: true, $type: 'string', $ne: '' },
+            // An empty id is stored as missing (see the setter), so every string here is a real one.
+            externalTransactionId: { $type: 'string' },
         },
     }
 );

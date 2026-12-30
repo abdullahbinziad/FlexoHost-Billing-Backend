@@ -7,6 +7,8 @@
         "dev": "ts-node-dev --respawn --transpile-only src/server.ts",
         "build": "tsc",
         "start": "node dist/server.js",
+        "start:worker": "node dist/worker.js",
+        "dev:worker": "ts-node-dev --respawn --transpile-only src/worker.ts",
         "lint": "eslint src --ext .ts",
         "format": "prettier --write \"src/**/*.ts\"",
         "seed": "ts-node src/seeders/index.ts",
@@ -22,7 +24,8 @@
         "migrate:whmcs": "ts-node src/scripts/whmcs-migration/run.ts",
         "migrate:whmcs:import": "ts-node src/scripts/whmcs-migration/import-sql.ts",
         "migrate:unset-legacy-smtp-fields": "ts-node src/scripts/migrate-unset-legacy-smtp-dashboard-fields.ts",
-        "test": "jest --forceExit"
+        "test": "jest --forceExit",
+        "test:integration": "jest --config jest.integration.config.js --forceExit"
     },
     "keywords": [
         "express",

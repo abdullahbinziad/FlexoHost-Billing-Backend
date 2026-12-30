@@ -3,6 +3,7 @@
  * Same structure and design as /invoices/[id] (InvoiceDetail + InvoiceHeader + InvoiceBody).
  */
 
+import type { Browser } from 'puppeteer';
 import config from '../../../config';
 import type { IInvoiceDocument } from '../invoice.interface';
 import PaymentTransaction from '../../transaction/transaction.model';
@@ -77,6 +78,43 @@ function toPdfData(inv: any, transactions: TransactionForPdf[]): InvoicePdfData 
     };
 }
 
+/** Starting Chromium is slow and takes a lot of memory: share one, print one page at a time, close it when idle. */
+const BROWSER_IDLE_MS = 60 * 1000;
+let browser: Browser | undefined;
+let idleTimer: NodeJS.Timeout | undefined;
+let queue: Promise<unknown> = Promise.resolve();
+
+async function getBrowser(): Promise<Browser> {
+    if (browser?.connected) return browser;
+    const puppeteer = await import('puppeteer');
+    browser = await puppeteer.default.launch({
+        headless: true,
+        ...(process.env.PUPPETEER_EXECUTABLE_PATH
+            ? { executablePath: process.env.PUPPETEER_EXECUTABLE_PATH }
+            : {}),
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
+    });
+    return browser;
+}
+
+function inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const result = queue.then(async () => {
+        clearTimeout(idleTimer);
+        try {
+            return await work();
+        } finally {
+            idleTimer = setTimeout(() => {
+                const idle = browser;
+                browser = undefined;
+                idle?.close().catch(() => undefined);
+            }, BROWSER_IDLE_MS);
+            idleTimer.unref();
+        }
+    });
+    queue = result.catch(() => undefined);
+    return result;
+}
+
 export async function generateInvoicePdf(
     invoice: IInvoiceDocument | InvoiceForPdf,
     options?: { transactions?: TransactionForPdf[] }
@@ -91,28 +129,21 @@ export async function generateInvoicePdf(
         companyName: config.app.companyName,
     });
 
-    const puppeteer = await import('puppeteer');
-    const browser = await puppeteer.default.launch({
-        headless: true,
-        ...(process.env.PUPPETEER_EXECUTABLE_PATH
-            ? { executablePath: process.env.PUPPETEER_EXECUTABLE_PATH }
-            : {}),
-        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
+    return inTurn(async () => {
+        const page = await (await getBrowser()).newPage();
+        try {
+            await page.setContent(html, { waitUntil: 'networkidle0' });
+            await page.emulateMediaType('print');
+            const pdfBuffer = await page.pdf({
+                format: 'A4',
+                printBackground: true,
+                margin: { top: '0', right: '0', bottom: '0', left: '0' },
+            });
+            return Buffer.from(pdfBuffer);
+        } finally {
+            await page.close().catch(() => undefined);
+        }
     });
-
-    try {
-        const page = await browser.newPage();
-        await page.setContent(html, { waitUntil: 'networkidle0' });
-        await page.emulateMediaType('print');
-        const pdfBuffer = await page.pdf({
-            format: 'A4',
-            printBackground: true,
-            margin: { top: '0', right: '0', bottom: '0', left: '0' },
-        });
-        return Buffer.from(pdfBuffer);
-    } finally {
-        await browser.close();
-    }
 }
 
 export async function getInvoicePdfBuffer(invoice: IInvoiceDocument | InvoiceForPdf): Promise<Buffer> {

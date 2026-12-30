@@ -25,6 +25,7 @@ export const updateBillingSettingsHandler = catchAsync(async (req: Request, res:
         'overdueExtraChargeDays',
         'overdueExtraChargeAmount',
         'overdueExtraChargeType',
+        'overdueExtraChargeCurrency',
         'reminderPreDays',
         'reminderOverdue1Days',
         'reminderOverdue2Days',

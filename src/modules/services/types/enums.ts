@@ -60,10 +60,22 @@ export enum ProvisioningJobStatus {
     RUNNING = 'RUNNING',
     SUCCESS = 'SUCCESS',
     FAILED = 'FAILED',
+    /** Replaced by a newer action, or no longer needed when it was picked up. */
+    CANCELLED = 'CANCELLED',
 }
 
 export enum ServiceActionType {
     SUSPEND = 'SUSPEND',
     UNSUSPEND = 'UNSUSPEND',
     TERMINATE = 'TERMINATE',
+}
+
+/** Why a service is suspended. Decides whether a payment may switch it back on. */
+export enum SuspensionSource {
+    BILLING = 'BILLING',
+    /** The paid period ended and the customer does not renew. */
+    EXPIRED = 'EXPIRED',
+    TRIAL = 'TRIAL',
+    /** Abuse, manual or scheduled by staff. Only staff can lift it. */
+    ADMIN = 'ADMIN',
 }

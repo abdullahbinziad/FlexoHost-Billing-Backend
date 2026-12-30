@@ -7,6 +7,8 @@ const router = Router();
 // Initialize payment by directly passing raw init data (customers use /pay-invoice)
 router.post('/init', protect, restrictTo('admin', 'superadmin'), paymentController.initPayment);
 
+router.get('/gateways', protect, paymentController.listGateways);
+
 // Initialize payment directly for an invoice
 router.post('/pay-invoice', protect, paymentController.payInvoice);
 

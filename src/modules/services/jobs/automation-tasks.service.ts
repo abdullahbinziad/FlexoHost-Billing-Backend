@@ -14,6 +14,7 @@ import {
     getAutomationTaskRegistryItem,
 } from './automation-task.registry';
 import { auditLogSafe } from '../../activity-log/activity-log.service';
+import { reconciliationService } from '../../billing/reconciliation.service';
 import { automationAlertService } from '../core/automation-alert.service';
 import { automationDigestService } from '../core/automation-digest.service';
 import { automationTaskLockService } from '../core/automation-task-lock.service';
@@ -195,6 +196,17 @@ class AutomationTasksService {
         });
     }
 
+    runPaymentCheck(source: TaskSource = 'cron') {
+        return runWithAudit('payment-check', source, async () => {
+            const { default: paymentService } = await import('../../payment/payment.service');
+            return paymentService.checkOpenAttempts();
+        });
+    }
+
+    runReconciliation(source: TaskSource = 'cron') {
+        return runWithAudit('reconciliation', source, () => reconciliationService.run());
+    }
+
     runDigestEmail(source: TaskSource = 'cron') {
         return runWithAudit('digest-email', source, async () =>
             automationDigestService.sendLatestDigest()
@@ -225,6 +237,10 @@ class AutomationTasksService {
                 return this.runDomainSync(source);
             case 'trial-lifecycle':
                 return this.runTrialLifecycle(source);
+            case 'payment-check':
+                return this.runPaymentCheck(source);
+            case 'reconciliation':
+                return this.runReconciliation(source);
             case 'digest-email':
                 return this.runDigestEmail(source);
             default:

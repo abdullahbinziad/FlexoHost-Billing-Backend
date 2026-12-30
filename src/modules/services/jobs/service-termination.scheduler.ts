@@ -1,10 +1,9 @@
 import Service from '../service.model';
-import Client from '../../client/client.model';
 import Invoice from '../../invoice/invoice.model';
-import ServiceActionJob from '../models/service-action-job.model';
-import ServiceAuditLog from '../models/service-audit-log.model';
 import TerminationWarningLog from '../models/termination-warning-log.model';
-import { ServiceStatus, ServiceActionType, ProvisioningJobStatus } from '../types/enums';
+import { ServiceStatus, ServiceActionType, ServiceType, SuspensionSource } from '../types/enums';
+import { enqueueServiceAction } from '../core/service-action-queue';
+import { getSuspensionSource, isLiftedByPayment } from '../core/suspension.util';
 import { getBillingSettings } from '../../billing-settings/billing-settings.service';
 import config from '../../../config';
 import * as emailService from '../../email/email.service';
@@ -36,6 +35,7 @@ export class ServiceTerminationScheduler {
 
         const suspendedServices = await Service.find({
             status: ServiceStatus.SUSPENDED,
+            type: { $ne: ServiceType.DOMAIN },
             suspendedAt: { $exists: true, $ne: null },
         })
             .populate({ path: 'clientId', select: 'contactEmail firstName lastName user', populate: { path: 'user', select: 'email' } })
@@ -46,7 +46,7 @@ export class ServiceTerminationScheduler {
 
         for (const svc of suspendedServices) {
             const suspendedAt = svc.suspendedAt ? new Date(svc.suspendedAt) : null;
-            if (!suspendedAt) continue;
+            if (!suspendedAt || !isLiftedByPayment(getSuspensionSource(svc))) continue;
 
             const terminationDate = new Date(suspendedAt);
             terminationDate.setDate(terminationDate.getDate() + daysBeforeTermination);
@@ -149,117 +149,44 @@ export class ServiceTerminationScheduler {
         return { warningsSent };
     }
 
-    /**
-     * Job targeting Suspended services enforcing deep automated Termination rules.
-     */
-    async processTerminations() {
-        const settings = await getBillingSettings();
-        const daysBeforeTermination = settings.daysBeforeTermination ?? 30;
-        const terminationLimit = new Date();
-        terminationLimit.setDate(terminationLimit.getDate() - daysBeforeTermination);
+    /** Ask for termination of services that stayed suspended for non-payment too long, or that staff scheduled. */
+    async processTerminations(): Promise<number> {
+        const { daysBeforeTermination } = await getBillingSettings();
+        const cutoff = new Date();
+        cutoff.setDate(cutoff.getDate() - (daysBeforeTermination ?? 30));
+        let queued = 0;
 
-        const servicesToTerminate = await Service.find({
+        const suspended = await Service.find({
             status: ServiceStatus.SUSPENDED,
-            suspendedAt: { $lte: terminationLimit }
-        }).exec();
+            type: { $ne: ServiceType.DOMAIN },
+            suspendedAt: { $lte: cutoff },
+        }).lean();
+        for (const service of suspended) {
+            const source = getSuspensionSource(service);
+            if (!isLiftedByPayment(source)) continue; // abuse cases are for staff to decide
+            const job = await enqueueServiceAction({
+                serviceId: service._id as any,
+                action: ServiceActionType.TERMINATE,
+                source,
+                reason: service.meta?.suspendReason || 'Prolonged non-payment',
+            });
+            if (job) queued++;
+        }
 
-        const nowIso = new Date().toISOString();
-        const scheduledTerminations = await Service.find({
+        const scheduled = await Service.find({
             status: { $in: [ServiceStatus.ACTIVE, ServiceStatus.SUSPENDED, ServiceStatus.PROVISIONING] },
-            'meta.autoTerminateAt': { $exists: true, $ne: null, $lte: nowIso }
-        }).exec();
-
-        const merged = [...servicesToTerminate];
-        for (const svc of scheduledTerminations) {
-            if (!merged.some((m) => m._id.toString() === svc._id.toString())) {
-                merged.push(svc);
-            }
-        }
-
-        let terminatedCount = 0;
-
-        for (const svc of merged) {
-            const beforeStatus = svc.status;
-            svc.status = ServiceStatus.TERMINATED;
-            svc.terminatedAt = new Date();
-            await svc.save();
-
-            // 1. Audit Logging Native Protection
-            await ServiceAuditLog.create({
-                actorUserId: svc.clientId,
-                clientId: svc.clientId,
-                serviceId: svc._id,
-                action: 'TERMINATE',
-                beforeSnapshot: { status: beforeStatus, suspendedAt: svc.suspendedAt, autoTerminateAt: (svc.meta as any)?.autoTerminateAt },
-                afterSnapshot: { status: ServiceStatus.TERMINATED, suspendedAt: svc.suspendedAt, terminatedAt: svc.terminatedAt },
+            'meta.autoTerminateAt': { $type: 'string', $lte: new Date().toISOString() },
+        }).select('_id').lean();
+        for (const service of scheduled) {
+            const job = await enqueueServiceAction({
+                serviceId: service._id as any,
+                action: ServiceActionType.TERMINATE,
+                source: SuspensionSource.ADMIN,
+                reason: 'Scheduled by staff',
             });
-
-            const { auditLogSafe } = await import('../../activity-log/activity-log.service');
-            const eventType = (svc as any).type === 'HOSTING' ? 'hosting_terminated' : (svc as any).type === 'VPS' ? 'vps_terminated' : 'service_terminated';
-            auditLogSafe({
-                message: `Service ${svc._id} terminated by cron`,
-                type: eventType as any,
-                category: 'service',
-                actorType: 'system',
-                source: 'cron',
-                clientId: (svc.clientId as any)?.toString(),
-                serviceId: svc._id.toString(),
-            });
-
-            // 2. Queue Downstream Provider Termination execution natively!
-            try {
-                await ServiceActionJob.create({
-                    serviceId: svc._id,
-                    action: ServiceActionType.TERMINATE,
-                    status: ProvisioningJobStatus.QUEUED,
-                });
-            } catch (err: any) {
-                if (err.code !== 11000) {
-                    console.error('Failed to create TERMINATE service action job: ', err);
-                }
-            }
-
-            // Send service terminated email
-            this.sendTerminatedEmail(svc).catch((err: any) =>
-                logger.warn('[Termination] Failed to send terminated email:', err?.message)
-            );
-
-            terminatedCount++;
+            if (job) queued++;
         }
-
-        console.log(`[Scheduler] Termination enforcement sweep completed. Terminated ${terminatedCount} dead services safely.`);
-        return terminatedCount;
-    }
-
-    private async sendTerminatedEmail(svc: any): Promise<void> {
-        const client = await Client.findById(svc.clientId).select('contactEmail firstName lastName').lean();
-        if (!client) return;
-        const clientEmail = (client as any).contactEmail;
-        if (!clientEmail) return;
-
-        const customerName = [((client as any).firstName || '').trim(), ((client as any).lastName || '').trim()]
-            .filter(Boolean).join(' ') || 'Customer';
-
-        const serviceName = SERVICE_TYPE_LABELS[svc.type] || 'Service';
-        const serviceIdentifier = svc.serviceNumber || svc._id?.toString() || 'N/A';
-        const terminationReason = (svc.meta as any)?.suspendReason || 'Prolonged non-payment';
-
-        const baseUrl = config.frontendUrl.replace(/\/$/, '');
-        const restoreInfoUrl = `${baseUrl}/client`;
-        const supportUrl = `${baseUrl}/support`;
-
-        await emailService.sendTemplatedEmail({
-            to: clientEmail,
-            templateKey: 'service.terminated',
-            props: {
-                customerName,
-                serviceName,
-                serviceIdentifier,
-                terminationReason,
-                restoreInfoUrl,
-                supportUrl,
-            },
-        });
+        return queued;
     }
 }
 

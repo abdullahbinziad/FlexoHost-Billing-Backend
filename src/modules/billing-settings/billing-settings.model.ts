@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { DEFAULT_CURRENCY, SUPPORTED_CURRENCIES } from '../../config/currency.config';
 
 export interface IBillingSettings extends Document {
     key?: string;
@@ -16,6 +17,8 @@ export interface IBillingSettings extends Document {
     overdueExtraChargeAmount: number;
     /** 'fixed' | 'percent' - type of late fee (default: 'fixed') */
     overdueExtraChargeType: 'fixed' | 'percent';
+    /** Currency of a fixed late fee. Other invoices get the converted amount. */
+    overdueExtraChargeCurrency: string;
     /** @deprecated Use preReminderDays. Pre-reminder: days before due (default: 7) */
     reminderPreDays: number;
     /** @deprecated Use overdueReminderDays. Overdue reminder 1 (default: 3) */
@@ -53,6 +56,7 @@ const billingSettingsSchema = new Schema<IBillingSettings>(
         invoiceDueDays: { type: Number, default: 7, min: 1, max: 90 },
         overdueExtraChargeDays: { type: Number, default: 0, min: 0, max: 90 },
         overdueExtraChargeAmount: { type: Number, default: 0, min: 0 },
+        overdueExtraChargeCurrency: { type: String, enum: [...SUPPORTED_CURRENCIES], default: DEFAULT_CURRENCY },
         overdueExtraChargeType: { type: String, enum: ['fixed', 'percent'], default: 'fixed' },
         reminderPreDays: { type: Number, default: 7, min: 0, max: 30 },
         reminderOverdue1Days: { type: Number, default: 3, min: 0, max: 30 },
@@ -79,6 +83,7 @@ export const DEFAULT_BILLING_SETTINGS = {
     overdueExtraChargeDays: 0,
     overdueExtraChargeAmount: 0,
     overdueExtraChargeType: 'fixed',
+    overdueExtraChargeCurrency: DEFAULT_CURRENCY as string,
     reminderPreDays: 7,
     reminderOverdue1Days: 3,
     reminderOverdue2Days: 7,

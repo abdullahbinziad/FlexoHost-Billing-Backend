@@ -11,6 +11,7 @@ export interface IProvisioningJob extends Document {
     attempts: number;
     maxAttempts: number;
     idempotencyKey: string;
+    nextAttemptAt?: Date;
     lockedAt?: Date;
     lockOwner?: string;
     lastError?: string;
@@ -35,6 +36,7 @@ const provisioningJobSchema = new Schema<IProvisioningJob>(
         attempts: { type: Number, default: 0, required: true },
         maxAttempts: { type: Number, default: 3, required: true },
         idempotencyKey: { type: String, required: true, unique: true },
+        nextAttemptAt: { type: Date },
         lockedAt: { type: Date },
         lockOwner: { type: String },
         lastError: { type: String },

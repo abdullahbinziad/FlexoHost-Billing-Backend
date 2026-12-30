@@ -16,6 +16,10 @@ import { getDetailPersister } from '../provisioning/detail-persisters';
 import { registerProvisioningProviders } from '../provisioning/providers';
 import type { ProvisioningContext } from '../provisioning/types';
 import { computeInitialNextDueDate } from '../utils/billing-cycle.util';
+import { nextAttemptAfter } from '../../../utils/backoff';
+import { encrypt } from '../../../utils/encryption';
+import { escapeHtml } from '../../../utils/string.util';
+import Server from '../../server/server.model';
 import logger from '../../../utils/logger';
 import Invoice from '../../invoice/invoice.model';
 import { InvoiceStatus } from '../../invoice/invoice.interface';
@@ -63,18 +67,39 @@ export class ProvisioningWorker {
             try {
                 await this.processSingleJob(job);
             } catch (err: any) {
-                const newAttempts = job.attempts;
-                const finalStatus = newAttempts >= job.maxAttempts
+                const finalStatus = job.attempts >= job.maxAttempts
                     ? ProvisioningJobStatus.FAILED
                     : ProvisioningJobStatus.QUEUED;
 
                 await provisioningJobRepository.updateStatus((job._id as unknown) as string, finalStatus, {
                     lastError: err.message || 'Unknown error during job execution',
+                    nextAttemptAt: nextAttemptAfter(job.attempts),
                 });
             }
         }
 
         return lockedJobs.length;
+    }
+
+    /** Remembered for the module tab in admin: server, package and the encrypted first password. */
+    private async hostingModuleMeta(serviceId: string, orderItem: any, result: any): Promise<Record<string, unknown>> {
+        const current = await serviceRepository.findById(serviceId);
+        const details = (result.details || {}) as Record<string, any>;
+        const server = details.serverId ? await Server.findById(details.serverId).select('location').lean() : null;
+        const now = new Date().toISOString();
+        return {
+            ...(current?.meta || {}),
+            lastModuleServerId: details.serverId,
+            lastModuleWhmPackage: result.packageName,
+            lastModuleServerGroup: String(orderItem?.configSnapshot?.serverGroup || '').trim() || undefined,
+            lastModuleServerLocation: (server as any)?.location || undefined,
+            lastModuleUsername: result.remoteId,
+            lastModuleUsedAt: now,
+            ...(result.password && {
+                lastModulePasswordEncrypted: encrypt(result.password),
+                lastModulePasswordUpdatedAt: now,
+            }),
+        };
     }
 
     private async processSingleJob(job: any): Promise<void> {
@@ -203,6 +228,10 @@ export class ProvisioningWorker {
                 await persister(service._id as mongoose.Types.ObjectId, result.details);
             }
 
+            const moduleMeta = serviceType === ServiceType.HOSTING
+                ? await this.hostingModuleMeta(serviceId, orderItem, result)
+                : undefined;
+
             // 7. Update service ACTIVE and provisioning meta
             await serviceRepository.updateStatus(serviceId, ServiceStatus.ACTIVE, {
                 suspendedAt: null as any,
@@ -213,6 +242,7 @@ export class ProvisioningWorker {
                     remoteId: result.remoteId ?? undefined,
                     lastSyncedAt: new Date(),
                 },
+                ...(moduleMeta && { meta: moduleMeta }),
             });
 
             const clientEmail = (client as any)?.contactEmail || '';
@@ -295,6 +325,7 @@ export class ProvisioningWorker {
         } catch (provErr: any) {
             const errMsg = provErr?.message || 'Unknown error';
             logger.error(`[Provisioning] Job ${job._id} failed for orderItem ${job.orderItemId}: ${errMsg}`, provErr);
+            const willRetry = job.attempts < job.maxAttempts;
             const failedUpdate: Record<string, any> = {
                 provisioning: {
                     ...(service.provisioning || {}),
@@ -312,14 +343,17 @@ export class ProvisioningWorker {
                     recoveredRegistrar: cfg.registrar || undefined,
                 };
             }
-            await serviceRepository.updateStatus(serviceId, ServiceStatus.FAILED, failedUpdate);
+            await serviceRepository.updateStatus(serviceId, willRetry ? ServiceStatus.PROVISIONING : ServiceStatus.FAILED, failedUpdate);
+            // Tell staff at the first failure and when the retries are used up, not every time in between.
+            if (willRetry && job.attempts > 1) throw provErr;
+            const outcome = willRetry ? 'It will be tried again automatically.' : 'No more automatic retries.';
             adminAlertService.notify({
                 permission: serviceType === ServiceType.DOMAIN ? 'notifications:domain_alerts' : 'notifications:service_alerts',
                 category: serviceType === ServiceType.DOMAIN ? 'domain' : 'service',
                 severity: 'high',
                 source: 'cron',
                 title: `${serviceType} provisioning failed`,
-                message: `${serviceType} provisioning failed for service ${(service as any).serviceNumber || serviceId}: ${errMsg}`,
+                message: `${serviceType} provisioning failed for service ${(service as any).serviceNumber || serviceId}: ${errMsg}. ${outcome}`,
                 linkPath: serviceType === ServiceType.DOMAIN
                     ? `/admin/clients/${(job.clientId as any)?.toString?.()}/domains/${serviceId}`
                     : `/admin/clients/${(job.clientId as any)?.toString?.()}/${serviceType === ServiceType.VPS ? 'vps' : 'hosting'}/${serviceId}`,
@@ -330,8 +364,8 @@ export class ProvisioningWorker {
                 invoiceId: job.invoiceId?.toString(),
                 email: {
                     subject: `[Provisioning Alert] ${serviceType} provisioning failed`,
-                    html: `<p><strong>${serviceType} provisioning failed</strong></p><p>Service: ${(service as any).serviceNumber || serviceId}</p><p>Error: ${errMsg}</p>`,
-                    text: `${serviceType} provisioning failed. Service: ${(service as any).serviceNumber || serviceId}. Error: ${errMsg}`,
+                    html: `<p><strong>${serviceType} provisioning failed</strong></p><p>Service: ${(service as any).serviceNumber || serviceId}</p><p>Error: ${escapeHtml(errMsg)}</p><p>${outcome}</p>`,
+                    text: `${serviceType} provisioning failed. Service: ${(service as any).serviceNumber || serviceId}. Error: ${errMsg}. ${outcome}`,
                 },
                 meta: { serviceType, error: errMsg },
             }).catch((alertErr: any) => {

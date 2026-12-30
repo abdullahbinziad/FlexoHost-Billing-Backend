@@ -3,6 +3,8 @@ import InvoiceReminderLog from '../../invoice/invoice-reminder-log.model';
 import { InvoiceStatus, InvoiceItemType } from '../../invoice/invoice.interface';
 import { sendInvoiceReminderEmail, sendLateFeeAppliedEmail } from '../../invoice/invoice-email.service';
 import { auditLogSafe } from '../../activity-log/activity-log.service';
+import { roundMoney } from '../../../utils/money';
+import { convertAmount } from '../../exchange-rate/fx.service';
 import logger from '../../../utils/logger';
 import { getBillingSettings } from '../../billing-settings/billing-settings.service';
 import type { BillingSettingsDto } from '../../billing-settings/billing-settings.service';
@@ -125,8 +127,8 @@ export class InvoiceReminderScheduler {
             if (hasLateFee) continue;
 
             const feeAmount = extraType === 'percent'
-                ? Math.round((inv.balanceDue * extraAmount) / 100)
-                : extraAmount;
+                ? roundMoney((inv.balanceDue * extraAmount) / 100)
+                : convertAmount(extraAmount, settings.overdueExtraChargeCurrency, inv.currency);
             if (feeAmount <= 0) continue;
 
             inv.items = inv.items || [];
@@ -136,10 +138,7 @@ export class InvoiceReminderScheduler {
                 amount: feeAmount,
                 meta: { isLateFee: true },
             });
-            inv.subTotal = (inv.subTotal || 0) + feeAmount;
-            inv.total = (inv.total || 0) + feeAmount;
-            inv.balanceDue = (inv.balanceDue || 0) + feeAmount;
-            await inv.save();
+            await inv.save(); // totals follow from the items
 
             try {
                 const invoiceService = (await import('../../invoice/invoice.service')).default;
