@@ -351,7 +351,7 @@ class OrderService {
 
                 let domainPrice = isRegister ? periodPricing.register : periodPricing.transfer;
                 const domainRecurring = getRenewalPrice(periodPricing.renew, domainPrice);
-                const freeDomain = getFreeDomainType(product, billingCycle, tld, period, isRegister);
+                const freeDomain = getFreeDomainType(product, billingCycle, tld, period);
                 if (freeDomain) domainPrice = 0;
                 const domainPriceOverride = domainData.priceOverride != null
                     ? parseFloat(String(domainData.priceOverride))

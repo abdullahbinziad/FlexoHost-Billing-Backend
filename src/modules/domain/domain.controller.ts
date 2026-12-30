@@ -378,6 +378,7 @@ class DomainController {
         const service = owned?.service as any;
         return ApiResponse.ok(res, 'Domain details retrieved', {
             ...result,
+            autoRenew: service ? service.autoRenew !== false : result.autoRenew,
             billing: service
                 ? {
                       serviceId: service._id?.toString?.(),

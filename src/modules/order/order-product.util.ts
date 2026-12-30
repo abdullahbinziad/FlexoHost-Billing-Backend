@@ -28,19 +28,18 @@ const normalizeTerm = (value: unknown): string => String(value ?? '').toLowerCas
 const normalizeTld = (value: unknown): string => String(value ?? '').trim().toLowerCase().replace(/^\.?/, '.');
 
 /**
- * Does this product include the domain for free? Only a new one-year registration together with
+ * Does this product include the domain for free? Only for one year, registered or moved in together with
  * the hosting, for the billing cycles and extensions chosen in the product settings.
  */
 export function getFreeDomainType(
     product: any,
     billingCycle: string | undefined,
     tld: string,
-    period: string,
-    isRegister: boolean
+    period: string
 ): 'once' | 'recurring' | undefined {
     const rule = product?.freeDomain;
     if (!rule?.enabled || !['once', 'recurring'].includes(rule.type)) return undefined;
-    if (!isRegister || period !== '1') return undefined;
+    if (period !== '1') return undefined;
     if (!(rule.paymentTerms || []).some((term: unknown) => normalizeTerm(term) === normalizeTerm(billingCycle))) return undefined;
     if (!(rule.tlds || []).some((entry: unknown) => normalizeTld(entry) === normalizeTld(tld))) return undefined;
     return rule.type;

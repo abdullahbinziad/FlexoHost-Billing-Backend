@@ -1409,6 +1409,7 @@ class DomainService {
                 serviceId: s._id,
                 serviceNumber: s.serviceNumber,
                 status: s.status,
+                autoRenew: s.autoRenew !== false,
                 domainName,
                 registrar: (details as any)?.registrar || registrarFromOrder || undefined,
                 lifecycleStatus: details?.lifecycleStatus,

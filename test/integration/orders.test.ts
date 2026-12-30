@@ -118,6 +118,8 @@ describe('prices', () => {
         expect(monthly.invoice.total).toBe(1700);
         const twoYears = await placeOrder(product, { billingCycle: 'annually', domain: registration('two-years.com', 2) });
         expect(twoYears.invoice.total).toBe(6200);
+        const movedIn = await placeOrder(product, { billingCycle: 'annually', domain: { action: 'transfer', transfer: { domainName: 'moved-in.com', tld: '.com', eppCode: 'EPP-1' } } });
+        expect(movedIn.invoice.total).toBe(5000);
     });
 
     it('sets up an order that costs nothing', async () => {
