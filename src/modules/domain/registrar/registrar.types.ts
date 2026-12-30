@@ -58,6 +58,8 @@ export interface NamelyRegistrantPayload {
 export interface RegisterDomainParams {
     domain: string;
     years: number;
+    /** Domain owner. Registrars create or attach the contact from this. */
+    registrant?: RegistrarContact;
     registrantContactId?: string;
     adminContactId?: string;
     technicalContactId?: string;
@@ -97,6 +99,8 @@ export interface BulkRegisterItemResult {
 export interface TransferDomainParams {
     domain: string;
     authCode: string;
+    /** Domain owner. Registrars create or attach the contact from this. */
+    registrant?: RegistrarContact;
     registrantContactId?: string;
     adminContactId?: string;
     technicalContactId?: string;

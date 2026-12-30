@@ -2,6 +2,8 @@ export interface IPaymentGateway {
     name: string;
     init(data: any): Promise<any>;
     validate(data: any): Promise<any>;
+    /** Look up a payment by our own transaction id. */
+    queryByTransactionId?(tranId: string): Promise<any>;
     // Optional methods can be added later as needed
 }
 

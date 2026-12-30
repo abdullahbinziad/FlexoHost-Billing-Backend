@@ -2,6 +2,7 @@ export enum ServiceType {
     DOMAIN = 'DOMAIN',
     HOSTING = 'HOSTING',
     VPS = 'VPS',
+    SSL = 'SSL',
     EMAIL = 'EMAIL',
     LICENSE = 'LICENSE',
 }

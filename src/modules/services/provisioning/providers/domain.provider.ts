@@ -4,25 +4,16 @@ import { DomainLifecycleStatus, DomainOperationType, DomainTransferStatus } from
 import { DOMAIN_CONFIG } from '../../../domain/domain.config';
 import { getEffectiveDefaultNameserversForProvision } from '../../../domain/domain-system-settings.service';
 import { domainRegistrarService } from '../../../domain/registrar/domain-registrar.service';
+import { buildRegistrant, buildStoredContact } from '../../../domain/registrant-contact.util';
+import { openSecret, sealSecret } from '../../../../utils/encryption';
+import logger from '../../../../utils/logger';
 import { normalizeDomainFqdn } from '../../../domain/utils/domain-display';
-
-const STUB_CONTACT = {
-    firstName: 'Stub',
-    lastName: 'Stub',
-    email: 'stub@example.com',
-    phone: '123',
-    address1: '123',
-    city: 'Stub',
-    state: 'ST',
-    postcode: '123',
-    country: 'US',
-};
 
 export class DomainProvisioningProvider implements IProvisioningProvider {
     readonly type = ServiceType.DOMAIN;
 
     async provision(ctx: ProvisioningContext): Promise<ProvisioningResult> {
-        const { orderItem } = ctx;
+        const { orderItem, client } = ctx;
         const config = orderItem?.configSnapshot || {};
         const rawFqdn = String(config.domainName || '').trim() || 'unknown.com';
         const domainName = normalizeDomainFqdn(rawFqdn) || rawFqdn.toLowerCase();
@@ -37,12 +28,22 @@ export class DomainProvisioningProvider implements IProvisioningProvider {
             const nameservers = fromOrder.length >= 2 ? fromOrder : fallbackNs.length >= 2 ? fallbackNs : [];
             const contacts = config.contacts && typeof config.contacts === 'object' ? config.contacts : undefined;
 
+            // Register in the customer's name. An incomplete profile must not block a paid domain, so it
+            // then uses the registrar account's default contact and says so on the domain record.
+            const { contact: registrant, missing } = buildRegistrant(client);
+            if (!registrant) {
+                logger.warn(`[Domain] ${domainName}: customer profile is missing ${missing.join(', ')}; using the registrar default contact`);
+            }
+            const contactNote = registrant ? '' : ` (registrar default contact used, customer profile is missing: ${missing.join(', ')})`;
+            const eppCode = openSecret(config.eppCode);
+
             let remoteId: string;
             let registrarName: string;
             if (isTransfer) {
                 const res = await domainRegistrarService.transferDomain({
                     domain: domainName,
-                    authCode: config.eppCode || '',
+                    authCode: eppCode,
+                    registrant,
                     currency: 'USD',
                 }, config.registrar);
                 remoteId = res.remoteId;
@@ -51,6 +52,7 @@ export class DomainProvisioningProvider implements IProvisioningProvider {
                 const res = await domainRegistrarService.registerDomain({
                     domain: domainName,
                     years: config.years ?? config.period ?? 1,
+                    registrant,
                     currency: 'USD',
                 }, config.registrar);
                 remoteId = res.remoteId;
@@ -63,6 +65,7 @@ export class DomainProvisioningProvider implements IProvisioningProvider {
             const tld = (config.tld || '.com').toString().toLowerCase().replace(/^\./, '') || 'com';
             const sld = domainName.replace(new RegExp(`\\.${tld}$`, 'i'), '') || domainName.split('.')[0] || 'unknown';
 
+            const storedContact = buildStoredContact(client);
             const details: Record<string, unknown> = {
                 domainName,
                 sld,
@@ -73,16 +76,14 @@ export class DomainProvisioningProvider implements IProvisioningProvider {
                 lifecycleStatus: isTransfer
                     ? DomainLifecycleStatus.PENDING_TRANSFER
                     : DomainLifecycleStatus.PENDING_REGISTRATION,
-                lifecycleReason: isTransfer ? 'Transfer requested' : 'Registration requested',
+                lifecycleReason: `${isTransfer ? 'Transfer requested' : 'Registration requested'}${contactNote}`,
                 lifecycleUpdatedAt: new Date(),
-                eppCodeEncrypted: isTransfer && config.eppCode
-                    ? Buffer.from(config.eppCode).toString('base64')
-                    : undefined,
+                eppCodeEncrypted: isTransfer ? sealSecret(eppCode) : undefined,
                 contacts: {
-                    registrant: STUB_CONTACT,
-                    admin: STUB_CONTACT,
-                    tech: STUB_CONTACT,
-                    billing: STUB_CONTACT,
+                    registrant: storedContact,
+                    admin: storedContact,
+                    tech: storedContact,
+                    billing: storedContact,
                 },
                 contactsSameAsRegistrant: !contacts,
                 nameservers,

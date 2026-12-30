@@ -62,6 +62,10 @@ export const seedUsers = async (): Promise<void> => {
             createdUsers.push(user);
         }
 
+        // stdout only: the logger also writes to files
+        for (const u of defaultUsers) process.stdout.write(`   ${u.email}  password: ${u.password}\n`);
+        process.stdout.write('   Save these passwords now and change them after the first login.\n');
+
         logger.info(`✅ Successfully seeded ${createdUsers.length} users and clients:`);
         for (let i = 0; i < createdUsers.length; i++) {
             logger.info(`   - ${defaultUsers[i].firstName} ${defaultUsers[i].lastName} (${createdUsers[i].email}) - Role: ${createdUsers[i].role}`);
@@ -76,6 +80,9 @@ export const seedUsers = async (): Promise<void> => {
  * Clear all users from database
  */
 export const clearUsers = async (): Promise<void> => {
+    if (config.env === 'production') {
+        throw new Error('Refusing to delete all users and clients in production');
+    }
     try {
         logger.info('🗑️  Clearing existing users and clients...');
         const userResult = await User.deleteMany({});

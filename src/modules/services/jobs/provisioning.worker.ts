@@ -144,7 +144,7 @@ export class ProvisioningWorker {
                 currency: order.currency || DEFAULT_CURRENCY,
                 priceSnapshot: {
                     setup: 0,
-                    recurring: orderItem.pricingSnapshot?.total || 0,
+                    recurring: orderItem.pricingSnapshot?.recurring || orderItem.pricingSnapshot?.total || 0,
                     discount: 0,
                     tax: 0,
                     total: orderItem.pricingSnapshot?.total || 0,

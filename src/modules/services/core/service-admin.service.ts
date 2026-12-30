@@ -1,3 +1,4 @@
+import { getCyclePricing, getRenewalPrice } from '../../order/order-pricing.util';
 import { serviceRepository, provisioningJobRepository, hostingDetailsRepository } from '../repositories';
 import ServiceAuditLog, { ServiceAdminAction } from '../models/service-audit-log.model';
 import {
@@ -36,12 +37,6 @@ export class ServiceAdminService {
         };
     }
 
-    private getProductPricingCycleKey(billingCycle: string): string {
-        const normalized = String(billingCycle || '').trim().toLowerCase();
-        if (normalized === 'semiannually') return 'semiAnnually';
-        return normalized;
-    }
-
     private async resolvePricingFromProduct(
         productId: string,
         billingCycle: string,
@@ -53,7 +48,6 @@ export class ServiceAdminService {
             throw new Error('Selected product is not a hosting package');
         }
 
-        const cycleKey = this.getProductPricingCycleKey(billingCycle);
         const pricingRows = Array.isArray((product as any).pricing) ? (product as any).pricing : [];
         if (pricingRows.length === 0) throw new Error('Selected package has no pricing configured');
 
@@ -62,11 +56,11 @@ export class ServiceAdminService {
         const selectedRow = preferredRow || pricingRows[0];
         if (!selectedRow) throw new Error('Selected package has no valid pricing rows');
 
-        const cyclePricing = (selectedRow as any)?.[cycleKey];
+        const cyclePricing = getCyclePricing(selectedRow, billingCycle);
         if (!cyclePricing?.enable) {
             throw new Error(`Selected package does not have ${billingCycle} cycle enabled`);
         }
-        const recurring = Number(cyclePricing?.renewPrice ?? cyclePricing?.price ?? 0);
+        const recurring = getRenewalPrice(cyclePricing.renewPrice, cyclePricing.price);
         const setup = Number(cyclePricing?.setupFee ?? 0);
         if (!Number.isFinite(recurring) || recurring < 0 || !Number.isFinite(setup) || setup < 0) {
             throw new Error('Selected package has invalid pricing values');

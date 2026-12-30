@@ -4,8 +4,8 @@ import { protect, restrictTo } from '../../middlewares/auth'; // Assuming authen
 
 const router = Router();
 
-// Initialize payment by directly passing invoice init data
-router.post('/init', protect, paymentController.initPayment);
+// Initialize payment by directly passing raw init data (customers use /pay-invoice)
+router.post('/init', protect, restrictTo('admin', 'superadmin'), paymentController.initPayment);
 
 // Initialize payment directly for an invoice
 router.post('/pay-invoice', protect, paymentController.payInvoice);

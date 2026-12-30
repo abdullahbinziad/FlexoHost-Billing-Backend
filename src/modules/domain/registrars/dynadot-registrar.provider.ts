@@ -74,6 +74,19 @@ export class DynadotRegistrarProvider implements IRegistrarProvider {
         return domains.map((d) => byDomain.get(d) ?? { domain: d, available: false });
     }
 
+    /** Contact ids for register/transfer. Creates a Dynadot contact when only owner details are given. */
+    private async resolveContactIds(params: RegisterDomainParams | TransferDomainParams): Promise<Record<string, string>> {
+        const ownerId =
+            params.registrantContactId ?? (params.registrant ? await this.createRegistrarContact(params.registrant) : undefined);
+        const ids: Record<string, string | undefined> = {
+            registrant_contact: ownerId,
+            admin_contact: params.adminContactId ?? ownerId,
+            technical_contact: params.technicalContactId ?? ownerId,
+            billing_contact: params.billingContactId ?? ownerId,
+        };
+        return Object.fromEntries(Object.entries(ids).filter((entry): entry is [string, string] => entry[1] != null));
+    }
+
     // ---------- B) RegisterDomain -> register ----------
     async registerDomain(params: RegisterDomainParams): Promise<RegisterDomainResult> {
         const body: Record<string, string | number> = {
@@ -81,10 +94,7 @@ export class DynadotRegistrarProvider implements IRegistrarProvider {
             duration: params.years,
             currency: params.currency || 'USD',
         };
-        if (params.registrantContactId != null) body.registrant_contact = params.registrantContactId;
-        if (params.adminContactId != null) body.admin_contact = params.adminContactId;
-        if (params.technicalContactId != null) body.technical_contact = params.technicalContactId;
-        if (params.billingContactId != null) body.billing_contact = params.billingContactId;
+        Object.assign(body, await this.resolveContactIds(params));
         if (params.coupon) body.coupon = params.coupon;
         const data = await callDynadot('register', body);
         const wrapper = Object.values(data)[0] as Record<string, unknown> | undefined;
@@ -164,10 +174,7 @@ export class DynadotRegistrarProvider implements IRegistrarProvider {
             auth: params.authCode,
             currency: params.currency || 'USD',
         };
-        if (params.registrantContactId != null) body.registrant_contact = params.registrantContactId;
-        if (params.adminContactId != null) body.admin_contact = params.adminContactId;
-        if (params.technicalContactId != null) body.technical_contact = params.technicalContactId;
-        if (params.billingContactId != null) body.billing_contact = params.billingContactId;
+        Object.assign(body, await this.resolveContactIds(params));
         if (params.coupon) body.coupon = params.coupon;
         const data = await callDynadot('transfer', body);
         const wrapper = Object.values(data)[0] as Record<string, unknown> | undefined;

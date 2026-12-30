@@ -105,7 +105,14 @@ const userSchema = new Schema<IUser>(
 userSchema.index({ role: 1 });
 userSchema.index({ roleId: 1 });
 userSchema.index({ active: 1 });
-userSchema.index({ provider: 1, providerId: 1 }, { sparse: true, unique: true });
+// Only accounts linked to an external provider have a providerId. A sparse compound index still
+// covers email/password users (provider is always set), so it would allow only one of them.
+export const USER_PROVIDER_INDEX = {
+    name: 'provider_1_providerId_1',
+    unique: true,
+    partialFilterExpression: { providerId: { $type: 'string' } },
+};
+userSchema.index({ provider: 1, providerId: 1 }, USER_PROVIDER_INDEX);
 
 // Pre-save middleware to hash password (skip for social-only users with no password)
 userSchema.pre('save', async function (next) {

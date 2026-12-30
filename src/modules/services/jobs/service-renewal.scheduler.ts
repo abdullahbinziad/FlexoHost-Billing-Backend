@@ -97,7 +97,7 @@ export class ServiceRenewalScheduler {
             );
 
             const invoiceItems = services.map(svc => {
-                const itemType = svc.type === 'DOMAIN' ? InvoiceItemType.DOMAIN : InvoiceItemType.HOSTING;
+                const itemType = InvoiceItemType[svc.type as keyof typeof InvoiceItemType] ?? InvoiceItemType.HOSTING;
                 const primaryDomain = svc.type === 'HOSTING'
                     ? (primaryDomainByServiceId.get(svc._id.toString()) || '').trim()
                     : '';
