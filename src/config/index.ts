@@ -8,6 +8,8 @@ interface Config {
     env: string;
     port: number;
     apiVersion: string;
+    /** Proxy addresses/subnets whose X-Forwarded-For is trusted. Env: TRUST_PROXY (comma separated) */
+    trustProxy: string[];
     mongodb: {
         uri: string;
         testUri: string;
@@ -68,6 +70,8 @@ interface Config {
         settingsEncryptionKey: string;
         /** Optional; app token encryption uses this or jwt.secret. Env: ENCRYPTION_KEY */
         encryptionKey: string;
+        /** Old keys still accepted for decryption after a rotation. Env: ENCRYPTION_KEY_PREVIOUS (comma separated) */
+        previousEncryptionKeys: string[];
     };
     whm: {
         host: string;
@@ -182,6 +186,10 @@ const config: Config = {
     env: process.env.NODE_ENV || 'development',
     port: parseInt(process.env.PORT || '5000', 10),
     apiVersion: process.env.API_VERSION || 'v1',
+    trustProxy: (process.env.TRUST_PROXY || 'loopback,linklocal,uniquelocal')
+        .split(',')
+        .map((value) => value.trim())
+        .filter(Boolean),
 
     mongodb: {
         uri: process.env.MONGODB_URI || 'mongodb://localhost:27017/billing-software',
@@ -246,6 +254,10 @@ const config: Config = {
         csrfTokenBytes: 32,
         settingsEncryptionKey: process.env.SETTINGS_ENCRYPTION_KEY || '',
         encryptionKey: process.env.ENCRYPTION_KEY || '',
+        previousEncryptionKeys: (process.env.ENCRYPTION_KEY_PREVIOUS || '')
+            .split(',')
+            .map((value) => value.trim())
+            .filter(Boolean),
     },
     whm: {
         host: process.env.WHM_HOST || '',

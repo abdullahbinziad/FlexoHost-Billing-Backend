@@ -7,6 +7,7 @@ import type {
     AccountBalanceResult,
     DomainAvailabilityResult,
     DomainContactDetails,
+    NamelyRegistrantPayload,
     DnsRecord,
     DomainInformation,
     GetEppCodeParams,
@@ -75,7 +76,15 @@ function buildRegistrantBody(
     params: RegisterDomainParams,
     settings: Record<string, unknown>
 ): Record<string, string> {
-    const nr = params.namelyRegistrant;
+    const owner = params.registrant;
+    const nr: Partial<NamelyRegistrantPayload> | undefined = params.namelyRegistrant ?? (owner && {
+        name: owner.name,
+        email: owner.email,
+        phone: owner.phonenum ? `+${owner.phonecc}${owner.phonenum}` : undefined,
+        address: owner.address1,
+        city: owner.city,
+        country: owner.country,
+    });
     const name =
         nr?.name?.trim() ||
         String(settings.defaultRegistrantName || '').trim() ||

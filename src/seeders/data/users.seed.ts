@@ -1,11 +1,18 @@
+import crypto from 'crypto';
 import { USER_ROLES } from '../../modules/user/user.const';
 
-export const defaultUsers = [
+/**
+ * Passwords are never stored in the code. Set SEED_*_PASSWORD, or a random one is generated and
+ * printed once by the seeder. Demo accounts are only created outside production.
+ */
+const seedPassword = (envName: string): string => process.env[envName] || crypto.randomBytes(12).toString('base64url');
+
+const adminUsers = [
     {
         firstName: 'Super',
         lastName: 'Admin',
-        email: 'superadmin@gmail.com',
-        password: 'SuperAdmin@123',
+        email: process.env.SEED_SUPERADMIN_EMAIL || 'superadmin@gmail.com',
+        password: seedPassword('SEED_SUPERADMIN_PASSWORD'),
         role: USER_ROLES.SUPERADMIN,
         verified: true,
         active: true,
@@ -21,8 +28,8 @@ export const defaultUsers = [
     {
         firstName: 'Admin',
         lastName: 'User',
-        email: 'admin@gmail.com',
-        password: 'As@83.com',
+        email: process.env.SEED_ADMIN_EMAIL || 'admin@gmail.com',
+        password: seedPassword('SEED_ADMIN_PASSWORD'),
         role: USER_ROLES.ADMIN,
         verified: true,
         active: true,
@@ -35,11 +42,14 @@ export const defaultUsers = [
             postCode: '12345',
         },
     },
+];
+
+const demoUsers = [
     {
         firstName: 'Moderator',
         lastName: 'User',
         email: 'moderator@example.com',
-        password: 'Moderator@123456',
+        password: seedPassword('SEED_DEMO_PASSWORD'),
         role: USER_ROLES.MODERATOR,
         verified: true,
         active: true,
@@ -56,7 +66,7 @@ export const defaultUsers = [
         firstName: 'Test',
         lastName: 'User',
         email: 'user@example.com',
-        password: 'User@123456',
+        password: seedPassword('SEED_DEMO_PASSWORD'),
         role: USER_ROLES.USER,
         verified: true,
         active: true,
@@ -73,7 +83,7 @@ export const defaultUsers = [
         firstName: 'John',
         lastName: 'Doe',
         email: 'john.doe@example.com',
-        password: 'JohnDoe@123456',
+        password: seedPassword('SEED_DEMO_PASSWORD'),
         role: USER_ROLES.USER,
         verified: false,
         active: true,
@@ -83,10 +93,13 @@ export const defaultUsers = [
         firstName: 'Jane',
         lastName: 'Smith',
         email: 'jane.smith@example.com',
-        password: 'JaneSmith@123456',
+        password: seedPassword('SEED_DEMO_PASSWORD'),
         role: USER_ROLES.USER,
         verified: true,
         active: true,
         phone: '+1234567894',
     },
 ];
+
+export const defaultUsers =
+    process.env.NODE_ENV === 'production' ? adminUsers : [...adminUsers, ...demoUsers];

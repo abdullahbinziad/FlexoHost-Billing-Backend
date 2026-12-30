@@ -17,6 +17,9 @@
 | `JWT_ACCESS_EXPIRATION` | Access token TTL (e.g. 60m) |
 | `JWT_REFRESH_EXPIRATION` | Refresh token TTL (e.g. 7d) |
 | `JWT_COOKIE_EXPIRES_IN` | Cookie max-age in days |
+| `ENCRYPTION_KEY` | Key for stored WHM tokens, cPanel passwords and EPP codes. Defaults to `JWT_SECRET`; set a separate value. |
+| `ENCRYPTION_KEY_PREVIOUS` | Old keys (comma separated) still accepted for reading. When rotating a `JWT_SECRET` that was also used for encryption: set `ENCRYPTION_KEY` to a new value and put the old `JWT_SECRET` here. |
+| `SEED_SUPERADMIN_EMAIL` / `SEED_SUPERADMIN_PASSWORD` / `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD` | Accounts created by `npm run seed`. A missing password is generated and printed once. |
 | **URLs** | |
 | `FRONTEND_URL` | Client app origin (links in emails, redirects). Same as CORS in typical setup. |
 | `CORS_ORIGIN` | Allowed origin for CORS. Usually same as FRONTEND_URL. |
@@ -27,6 +30,7 @@
 | **Auth mode** | |
 | `COOKIE_ONLY_AUTH` | true = cookies only; false = tokens in body. |
 | **Rate limit** | |
+| `TRUST_PROXY` | Proxies whose `X-Forwarded-For` is trusted. Default `loopback,linklocal,uniquelocal` (local Nginx, Docker, Traefik). Add public proxy ranges such as Cloudflare if used. |
 | `RATE_LIMIT_WINDOW_MS` | Window length (ms). |
 | `RATE_LIMIT_MAX_REQUESTS` | Max requests per window. |
 | **Upload / ClamAV** | |
@@ -41,6 +45,7 @@
 | Variable | Purpose |
 |----------|---------|
 | `NEXT_PUBLIC_BACKEND_URL` | Backend origin (proxy target, rewrites, CSP). |
+| `BACKEND_INTERNAL_URL` | Optional, server only. Private backend address for the API proxy (e.g. `http://backend:5001`), so customer IPs reach the rate limiter. |
 | `NEXT_PUBLIC_FRONTEND_URL` | This app’s origin (SSR full URLs). `NEXT_PUBLIC_APP_URL` still supported. |
 | `NEXT_PUBLIC_API_TIMEOUT` | Request timeout (ms). |
 | `JWT_SECRET` | Must match backend if middleware verifies JWT. |

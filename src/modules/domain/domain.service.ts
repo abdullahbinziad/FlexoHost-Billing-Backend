@@ -28,6 +28,7 @@ import { getNextSequence, formatSequenceId } from '../../models/counter.model';
 import { getEffectiveDefaultNameserversForProvision } from './domain-system-settings.service';
 import invoiceService from '../invoice/invoice.service';
 import Invoice from '../invoice/invoice.model';
+import { openSecret } from '../../utils/encryption';
 import { InvoiceItemType, InvoiceStatus } from '../invoice/invoice.interface';
 import RenewalLedger from '../services/models/renewal-ledger.model';
 import { addBillingCycleToDate } from '../services/utils/billing-cycle.util';
@@ -1572,7 +1573,7 @@ class DomainService {
         const enc = (withEpp as any)?.eppCodeEncrypted;
         if (!enc) return null;
         try {
-            return Buffer.from(enc, 'base64').toString('utf8');
+            return openSecret(enc, (raw) => Buffer.from(raw, 'base64').toString('utf8'));
         } catch {
             return null;
         }

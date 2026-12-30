@@ -12,7 +12,37 @@ import provisioningWorker from '../jobs/provisioning.worker';
 import { getDetailPersister } from '../provisioning/detail-persisters';
 import logger from '../../../utils/logger';
 import { encrypt } from '../../../utils/encryption';
+import { adminAlertService } from '../../notification/admin-alert.service';
 import serviceNotificationService from './service-notification.service';
+
+/** Paid item without an automatic provider (VPS, SSL, ...): keep it pending and tell staff. */
+async function flagForManualSetup(orderItemId: string, serviceType: string, order: any, invoice: any): Promise<void> {
+    const service: any = await serviceRepository.findByOrderItemId(orderItemId);
+    if (!service || service.status !== ServiceStatus.PENDING || service.meta?.awaitingManualSetup) return;
+
+    const serviceId = service._id.toString();
+    await serviceRepository.updateStatus(serviceId, ServiceStatus.PENDING, {
+        meta: { ...(service.meta || {}), awaitingManualSetup: true },
+    } as any);
+    const message = `${serviceType} service ${service.serviceNumber} (order ${order.orderNumber}) is paid and needs manual setup.`;
+    adminAlertService.notify({
+        permission: 'notifications:service_alerts',
+        category: 'service',
+        severity: 'high',
+        source: 'system',
+        title: `${serviceType} needs manual setup`,
+        message,
+        linkPath: `/admin/orders/${order._id.toString()}`,
+        linkLabel: 'View order',
+        clientId: invoice.clientId?.toString?.(),
+        serviceId,
+        orderId: order._id.toString(),
+        invoiceId: invoice._id.toString(),
+        email: { subject: `[Action needed] ${serviceType} needs manual setup`, html: `<p>${message}</p>`, text: message },
+    }).catch((error: any) => {
+        logger.warn('[Provisioning] Manual setup alert failed:', error?.message || error);
+    });
+}
 
 /**
  * Handles the event when an invoice is fully paid.
@@ -23,6 +53,7 @@ export const handleInvoicePaid = async (invoiceId: string | mongoose.Types.Objec
     let skippedJobs = 0;
     let inlineProvisioned = 0;
     let inlineFailed = 0;
+    let manualSetups = 0;
 
     const invoice = await Invoice.findById(invoiceId).exec();
     if (!invoice) throw new Error(`Invoice not found: ${invoiceId}`);
@@ -136,6 +167,12 @@ export const handleInvoicePaid = async (invoiceId: string | mongoose.Types.Objec
             continue;
         }
 
+        if (serviceType !== ServiceType.DOMAIN) {
+            manualSetups++;
+            await flagForManualSetup(orderItemId, serviceType, order, invoice);
+            continue;
+        }
+
         const idempotencyKey = `${invoiceId}:${orderItemId}`;
 
         const existingJob = await provisioningJobRepository.findByIdempotencyKey(idempotencyKey);
@@ -180,6 +217,9 @@ export const handleInvoicePaid = async (invoiceId: string | mongoose.Types.Objec
             throw err;
         }
     }
+
+    // Orders with manual items stay PROCESSING until staff complete them.
+    if (manualSetups > 0) return { createdJobs, skippedJobs, inlineProvisioned, inlineFailed };
 
     try {
         const { orderService } = await import('../../order/order.service');

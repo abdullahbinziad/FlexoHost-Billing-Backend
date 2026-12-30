@@ -10,6 +10,10 @@ export enum InvoiceStatus {
 export enum InvoiceItemType {
     HOSTING = 'HOSTING',
     DOMAIN = 'DOMAIN',
+    VPS = 'VPS',
+    SSL = 'SSL',
+    EMAIL = 'EMAIL',
+    LICENSE = 'LICENSE',
     LATE_FEE = 'LATE_FEE',
 }
 

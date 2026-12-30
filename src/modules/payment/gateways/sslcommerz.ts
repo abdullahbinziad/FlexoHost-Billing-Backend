@@ -98,35 +98,39 @@ class SslCommerzPayment implements IPaymentGateway {
 
     async validate(data: { val_id: string }, url: string | false = false, method: string = "GET"): Promise<any> {
         return httpCall({
-            url: url || this.validationURL + `val_id=${data.val_id}&store_id=${this.store_id}&store_passwd=${this.store_passwd}&v=1&format=json`,
+            url: url || this.validationURL + `val_id=${encodeURIComponent(data.val_id)}&store_id=${encodeURIComponent(this.store_id)}&store_passwd=${encodeURIComponent(this.store_passwd)}&v=1&format=json`,
             method: method || "GET"
         });
     }
 
     async initiateRefund(data: { refund_amount: number; refund_remarks: string; bank_tran_id: string; refe_id: string }, url: string | false = false, method: string = "GET"): Promise<any> {
         return httpCall({
-            url: url || this.refundURL + `refund_amount=${data.refund_amount}&refund_remarks=${data.refund_remarks}&bank_tran_id=${data.bank_tran_id}&refe_id=${data.refe_id}&store_id=${this.store_id}&store_passwd=${this.store_passwd}&v=1&format=json`,
+            url: url || this.refundURL + `refund_amount=${encodeURIComponent(data.refund_amount)}&refund_remarks=${encodeURIComponent(data.refund_remarks)}&bank_tran_id=${encodeURIComponent(data.bank_tran_id)}&refe_id=${encodeURIComponent(data.refe_id)}&store_id=${encodeURIComponent(this.store_id)}&store_passwd=${encodeURIComponent(this.store_passwd)}&v=1&format=json`,
             method: method || "GET"
         });
     }
 
     async refundQuery(data: { refund_ref_id: string }, url: string | false = false, method: string = "GET"): Promise<any> {
         return httpCall({
-            url: url || this.refundQueryURL + `refund_ref_id=${data.refund_ref_id}&store_id=${this.store_id}&store_passwd=${this.store_passwd}&v=1&format=json`,
+            url: url || this.refundQueryURL + `refund_ref_id=${encodeURIComponent(data.refund_ref_id)}&store_id=${encodeURIComponent(this.store_id)}&store_passwd=${encodeURIComponent(this.store_passwd)}&v=1&format=json`,
             method: method || "GET"
         });
     }
 
     async transactionQueryBySessionId(data: { sessionkey: string }, url: string | false = false, method: string = "GET"): Promise<any> {
         return httpCall({
-            url: url || this.transactionQueryBySessionIdURL + `sessionkey=${data.sessionkey}&store_id=${this.store_id}&store_passwd=${this.store_passwd}&v=1&format=json`,
+            url: url || this.transactionQueryBySessionIdURL + `sessionkey=${encodeURIComponent(data.sessionkey)}&store_id=${encodeURIComponent(this.store_id)}&store_passwd=${encodeURIComponent(this.store_passwd)}&v=1&format=json`,
             method: method || "GET"
         });
     }
 
+    async queryByTransactionId(tranId: string): Promise<any> {
+        return this.transactionQueryByTransactionId({ tran_id: tranId });
+    }
+
     async transactionQueryByTransactionId(data: { tran_id: string }, url: string | false = false, method: string = "GET"): Promise<any> {
         return httpCall({
-            url: url || this.transactionQueryByTransactionIdURL + `tran_id=${data.tran_id}&store_id=${this.store_id}&store_passwd=${this.store_passwd}&v=1&format=json`,
+            url: url || this.transactionQueryByTransactionIdURL + `tran_id=${encodeURIComponent(data.tran_id)}&store_id=${encodeURIComponent(this.store_id)}&store_passwd=${encodeURIComponent(this.store_passwd)}&v=1&format=json`,
             method: method || "GET"
         });
     }

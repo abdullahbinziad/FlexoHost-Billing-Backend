@@ -35,7 +35,8 @@ import { getDetailPersister } from '../services/provisioning/detail-persisters';
 import { provisioningProviderRegistry } from '../services/provisioning/provider-registry';
 import { registerProvisioningProviders } from '../services/provisioning/providers';
 import { computeInitialNextDueDate } from '../services/utils/billing-cycle.util';
-import { encrypt } from '../../utils/encryption';
+import { encrypt, sealSecret } from '../../utils/encryption';
+import { getCyclePricing, getRenewalPrice } from './order-pricing.util';
 import type { WhmApiClient } from '../whm/whm-api-client';
 import serviceNotificationService from '../services/core/service-notification.service';
 
@@ -258,19 +259,21 @@ class OrderService {
                     throw new Error(`Pricing not available for currency: ${currency}`);
                 }
 
-                const cyclePricing = currencyPricing ? (currencyPricing as any)[billingCycle] : null;
-                if (cyclePricing && !cyclePricing.enable) {
+                const cyclePricing = getCyclePricing(currencyPricing, billingCycle);
+                if (product.paymentType !== 'free' && !cyclePricing?.enable) {
                     throw new Error(`Billing cycle ${billingCycle} not enabled for this product`);
                 }
 
                 let hostingSubtotal = cyclePricing?.price || 0;
                 let hostingSetupFee = cyclePricing?.setupFee || 0;
+                let hostingRecurring = getRenewalPrice(cyclePricing?.renewPrice, hostingSubtotal);
                 const productPriceOverride = payload.productPriceOverride != null
                     ? parseFloat(String(payload.productPriceOverride))
                     : NaN;
                 if (isAdminContext && !Number.isNaN(productPriceOverride) && productPriceOverride >= 0) {
                     hostingSubtotal = productPriceOverride;
                     hostingSetupFee = 0;
+                    hostingRecurring = productPriceOverride;
                 }
                 const qty = Math.max(1, parseInt(String(payload.qty || 1), 10) || 1);
                 const hostingTotalSingle = hostingSubtotal + hostingSetupFee;
@@ -307,7 +310,7 @@ class OrderService {
                     qty,
                     pricingSnapshot: {
                         setup: hostingSetupFee * qty,
-                        recurring: hostingSubtotal * qty,
+                        recurring: hostingRecurring * qty,
                         discount: 0,
                         tax: 0,
                         total: hostingTotal,
@@ -352,6 +355,7 @@ class OrderService {
                 }
 
                 let domainPrice = isRegister ? periodPricing.register : periodPricing.transfer;
+                const domainRecurring = getRenewalPrice(periodPricing.renew, domainPrice);
                 const domainPriceOverride = domainData.priceOverride != null
                     ? parseFloat(String(domainData.priceOverride))
                     : NaN;
@@ -374,7 +378,7 @@ class OrderService {
                     qty: 1,
                     pricingSnapshot: {
                         setup: 0,
-                        recurring: domainPrice,
+                        recurring: domainRecurring,
                         discount: 0,
                         tax: 0,
                         total: domainPrice,
@@ -385,7 +389,7 @@ class OrderService {
                         tld: tld,
                         period: parseInt(period),
                         years: parseInt(period),
-                        eppCode: isRegister ? undefined : domainData.eppCode
+                        eppCode: isRegister ? undefined : sealSecret(domainData.eppCode)
                     }
                 });
 
@@ -1585,7 +1589,7 @@ class OrderService {
                         currency: (order as any).currency || DEFAULT_CURRENCY,
                         priceSnapshot: {
                             setup: 0,
-                            recurring: (item as any).pricingSnapshot?.total || 0,
+                            recurring: (item as any).pricingSnapshot?.recurring || (item as any).pricingSnapshot?.total || 0,
                             discount: 0,
                             tax: 0,
                             total: (item as any).pricingSnapshot?.total || 0,

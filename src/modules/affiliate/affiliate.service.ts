@@ -790,7 +790,7 @@ class AffiliateService {
         };
     }
 
-    async getAdminClientAffiliate(clientId: string) {
+    async getAdminClientAffiliate(clientId: string): Promise<Record<string, any>> {
         await this.approveEligibleCommissions();
 
         const client = await Client.findById(clientId)

@@ -45,10 +45,9 @@ import csrfRoutes from './modules/csrf/csrf.routes';
 
 const app: Application = express();
 
-// Trust proxies securely (e.g., Nginx running locally)
-// 'loopback' trusts 127.0.0.1, making it automatically parse X-Forwarded-For correctly
-// if you place Nginx in front of Node.js.
-app.set('trust proxy', 'loopback');
+// Read the client IP from X-Forwarded-For only when the request came through a trusted proxy.
+// Default: loopback and private networks (local Nginx, Docker, Traefik). Override: TRUST_PROXY.
+app.set('trust proxy', config.trustProxy);
 
 // Security middleware
 app.use(helmet());

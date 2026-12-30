@@ -1,5 +1,6 @@
 import { Response, NextFunction } from 'express';
 import ApiError from '../utils/apiError';
+import catchAsync from '../utils/catchAsync';
 import { AuthRequest } from './auth';
 import Role from '../modules/role/role.model';
 import { hasPermission } from '../modules/role/permission.const';
@@ -8,7 +9,8 @@ import { hasPermission } from '../modules/role/permission.const';
  * Staff must have at least one of the listed permissions. Admin/superadmin bypass.
  */
 export const requireAnyPermission = (permissions: string[]) => {
-    return async (req: AuthRequest, res: Response, next: NextFunction) => {
+    // catchAsync: a denied request must reach the error handler, not become an unhandled rejection
+    return catchAsync(async (req: AuthRequest, res: Response, next: NextFunction) => {
         void res;
         const user = req.user;
         if (!user) {
@@ -33,7 +35,7 @@ export const requireAnyPermission = (permissions: string[]) => {
         }
 
         throw ApiError.forbidden('You do not have permission to perform this action.');
-    };
+    });
 };
 
 /**
@@ -43,7 +45,8 @@ export const requireAnyPermission = (permissions: string[]) => {
  * Supports resource:full (e.g. servers:full grants all servers:*).
  */
 export const requirePermission = (permission: string) => {
-    return async (req: AuthRequest, res: Response, next: NextFunction) => {
+    // catchAsync: a denied request must reach the error handler, not become an unhandled rejection
+    return catchAsync(async (req: AuthRequest, res: Response, next: NextFunction) => {
         void res;
         const user = req.user;
         if (!user) {
@@ -69,5 +72,5 @@ export const requirePermission = (permission: string) => {
         }
 
         throw ApiError.forbidden('You do not have permission to perform this action.');
-    };
+    });
 };
